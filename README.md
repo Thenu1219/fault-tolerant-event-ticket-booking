@@ -8,7 +8,7 @@ SCS2314 Middleware Architecture group assignment.
 | Name | Index Number | Email | Role |
 |------|--------------|-------|------|
 | Thenugi | 24000213| thenugi19@gmail.com| Time & ordering |
-| Yasiru | | | Consensus |
+| Yasiru | 24001724| | Consensus |
 | Dineth | | | Fault tolerance |
 | Chamethya | 24001678 | cradeesa@gmail.com | Fault tolerance |
 
