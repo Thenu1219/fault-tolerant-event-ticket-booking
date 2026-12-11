@@ -10,7 +10,7 @@ SCS2314 Middleware Architecture group assignment.
 | Thenugi | 24000213| thenugi19@gmail.com| Time & ordering |
 | Yasiru | | | Consensus |
 | Dineth | | | Fault tolerance |
-| Chamethya | | | Replication & consistency |
+| Chamethya | 24001678 | cradeesa@gmail.com | Fault tolerance |
 
 ## How to run
 (to be added)
