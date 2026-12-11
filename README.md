@@ -1,4 +1,16 @@
 # fault-tolerant-event-ticket-booking
-A fault-tolerant distributed event ticket booking system developed for the SCS2314 Middleware Architecture group assignment
-Name  |  Index Number  |Email  |  Role
-commited by yasiru
+
+A fault-tolerant distributed event ticket booking system developed for the
+SCS2314 Middleware Architecture group assignment.
+
+## Team
+
+| Name | Index Number | Email | Role |
+|------|--------------|-------|------|
+| Thenugi | | | Time & ordering |
+| Yasiru | | | Consensus |
+| Dineth | | | Fault tolerance |
+| Chamethya | | | Replication & consistency |
+
+## How to run
+(to be added)
