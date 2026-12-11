@@ -7,7 +7,7 @@ SCS2314 Middleware Architecture group assignment.
 
 | Name | Index Number | Email | Role |
 |------|--------------|-------|------|
-| Thenugi | | | Time & ordering |
+| Thenugi | 24000213| | Time & ordering |
 | Yasiru | | | Consensus |
 | Dineth | | | Fault tolerance |
 | Chamethya | | | Replication & consistency |
