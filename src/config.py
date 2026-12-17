@@ -39,6 +39,13 @@ class NodeConfig(BaseModel):
 
         return value
 
+    def __iter__(self):
+        for name, value in super().__iter__():
+            if name == "cluster_members":
+                yield name, value.copy()
+            else:
+                yield name, value
+
     @field_validator("node_id")
     @classmethod
     def validate_node_id(cls, value: str) -> str:

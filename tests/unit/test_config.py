@@ -282,3 +282,27 @@ def test_invalid_membership_json_type(
 
     with pytest.raises(ValidationError):
         load_config()
+
+
+def test_dictionary_conversion_preserves_membership():
+    config = make_config()
+
+    exported = dict(config)
+    exported["cluster_members"].clear()
+
+    assert config.cluster_members == make_members()
+    assert config.cluster_size == 3
+    assert config.quorum_size == 2
+    assert len(config.peers) == 2
+
+
+def test_model_dump_preserves_membership():
+    config = make_config()
+
+    exported = config.model_dump()
+    exported["cluster_members"].clear()
+
+    assert config.cluster_members == make_members()
+    assert config.cluster_size == 3
+    assert config.quorum_size == 2
+    assert len(config.peers) == 2
