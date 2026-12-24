@@ -1,0 +1,265 @@
+"""Durable Raft metadata and Lamport clock storage."""
+
+import sqlite3
+from dataclasses import dataclass
+
+
+class StorageError(RuntimeError):
+    """Raised when a durable storage operation fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class StorageSnapshot:
+    """Immutable snapshot of persistent Raft state."""
+
+    current_term: int
+    voted_for: str | None
+    commit_index: int
+    last_applied: int
+    last_log_index: int
+    last_log_term: int
+
+
+class SQLiteStore:
+    """Storage adapter for an initialized SQLite database."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        """Use a caller-owned, initialized SQLite connection.
+
+        Write operations require an idle connection.
+        The caller must serialize access to a shared connection.
+        """
+        self._db = db
+
+    def load(self) -> StorageSnapshot:
+        """Load and validate the durable Raft state."""
+        try:
+            row = self._db.execute(
+                """
+                SELECT
+                    rm.current_term,
+                    rm.voted_for,
+                    rm.commit_index,
+                    sm.last_applied,
+                    COALESCE(rl.log_index, 0),
+                    COALESCE(rl.term, 0)
+                FROM raft_metadata AS rm
+                CROSS JOIN state_metadata AS sm
+                LEFT JOIN raft_log AS rl
+                    ON rl.log_index = (
+                        SELECT MAX(log_index)
+                        FROM raft_log
+                    )
+                WHERE rm.singleton = 1
+                    AND sm.singleton = 1
+                """
+            ).fetchone()
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to load Raft metadata"
+            ) from exc
+
+        if row is None:
+            raise StorageError(
+                "Required Raft metadata is missing"
+            )
+
+        snapshot = StorageSnapshot(*row)
+
+        numeric_fields = (
+            snapshot.current_term,
+            snapshot.commit_index,
+            snapshot.last_applied,
+            snapshot.last_log_index,
+            snapshot.last_log_term,
+        )
+
+        if any(
+            type(value) is not int or value < 0
+            for value in numeric_fields
+        ):
+            raise StorageError(
+                "Invalid numeric Raft metadata"
+            )
+
+        if snapshot.voted_for is not None and (
+            not isinstance(snapshot.voted_for, str)
+            or not snapshot.voted_for.strip()
+        ):
+            raise StorageError(
+                "Invalid persisted vote"
+            )
+
+        if not (
+            0 <= snapshot.last_applied
+            <= snapshot.commit_index
+            <= snapshot.last_log_index
+        ):
+            raise StorageError(
+                "Invalid Raft progress indices"
+            )
+
+        return snapshot
+
+    def persist_term_vote(
+        self,
+        term: int,
+        voted_for: str | None,
+    ) -> None:
+        """Atomically persist a valid Raft term and vote."""
+
+        if type(term) is not int or not (
+            0 <= term <= 2**63 - 1
+        ):
+            raise ValueError(
+                "Term must be a valid non-negative SQLite integer"
+            )
+
+        if voted_for is not None and (
+            not isinstance(voted_for, str)
+            or not voted_for.strip()
+        ):
+            raise ValueError(
+                "Vote must be None or a non-empty node identifier"
+            )
+
+        if self._db.in_transaction:
+            raise StorageError(
+                "Storage operation requires an independent transaction"
+            )
+
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+
+            try:
+                current = self.load()
+
+                if term < current.current_term:
+                    raise ValueError(
+                        "Current term cannot regress"
+                    )
+
+                if (
+                    term == current.current_term
+                    and current.voted_for is not None
+                    and voted_for != current.voted_for
+                ):
+                    raise ValueError(
+                        "Cannot change or clear an existing "
+                        "vote in the same term"
+                    )
+
+                if (
+                    term != current.current_term
+                    or voted_for != current.voted_for
+                ):
+                    cursor = self._db.execute(
+                        """
+                        UPDATE raft_metadata
+                        SET current_term = ?,
+                            voted_for = ?
+                        WHERE singleton = 1
+                        """,
+                        (term, voted_for),
+                    )
+
+                    if cursor.rowcount != 1:
+                        raise StorageError(
+                            "Raft metadata update failed"
+                        )
+
+                self._db.execute("COMMIT")
+
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to persist Raft term and vote"
+            ) from exc
+
+    def load_clock(self) -> int:
+        """Load and validate the durable Lamport counter."""
+        try:
+            row = self._db.execute(
+                """
+                SELECT lamport
+                FROM clock_metadata
+                WHERE singleton = 1
+                """
+            ).fetchone()
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to load logical clock"
+            ) from exc
+
+        if row is None:
+            raise StorageError(
+                "Required clock metadata is missing"
+            )
+
+        value = row[0]
+
+        if type(value) is not int or value < 0:
+            raise StorageError(
+                "Invalid persisted logical clock"
+            )
+
+        return value
+
+    def persist_clock(self, value: int) -> None:
+        """Atomically persist a non-regressing Lamport counter."""
+
+        if type(value) is not int or not (
+            0 <= value <= 2**63 - 1
+        ):
+            raise ValueError(
+                "Clock must be a valid non-negative SQLite integer"
+            )
+
+        if self._db.in_transaction:
+            raise StorageError(
+                "Storage operation requires an independent transaction"
+            )
+
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+
+            try:
+                current = self.load_clock()
+
+                if value < current:
+                    raise ValueError(
+                        "Logical clock cannot regress"
+                    )
+
+                if value != current:
+                    cursor = self._db.execute(
+                        """
+                        UPDATE clock_metadata
+                        SET lamport = ?
+                        WHERE singleton = 1
+                        """,
+                        (value,),
+                    )
+
+                    if cursor.rowcount != 1:
+                        raise StorageError(
+                            "Clock metadata update failed"
+                        )
+
+                self._db.execute("COMMIT")
+
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to persist logical clock"
+            ) from exc
