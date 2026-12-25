@@ -1,7 +1,12 @@
-"""Durable Raft metadata and Lamport clock storage."""
+"""Durable Raft metadata, log and Lamport clock storage."""
 
+import json
 import sqlite3
 from dataclasses import dataclass
+
+from pydantic import ValidationError
+
+from src.common.schemas import Command, LogEntry
 
 
 class StorageError(RuntimeError):
@@ -262,4 +267,397 @@ class SQLiteStore:
         except sqlite3.Error as exc:
             raise StorageError(
                 "Failed to persist logical clock"
+            ) from exc
+
+    @staticmethod
+    def _validate_log_integer(
+        value: int,
+        name: str,
+        minimum: int = 0,
+    ) -> None:
+        """Validate an integer used in Raft log operations."""
+
+        if type(value) is not int or not (
+            minimum <= value <= 2**63 - 1
+        ):
+            raise ValueError(
+                f"{name} must be a valid SQLite integer "
+                f"greater than or equal to {minimum}"
+            )
+
+    def term_at(self, index: int) -> int | None:
+        """Return the term stored at a particular log index."""
+
+        self._validate_log_integer(index, "Log index")
+
+        if index == 0:
+            return 0
+
+        try:
+            row = self._db.execute(
+                """
+                SELECT term
+                FROM raft_log
+                WHERE log_index = ?
+                """,
+                (index,),
+            ).fetchone()
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to read Raft log term"
+            ) from exc
+
+        if row is None:
+            return None
+
+        term = row[0]
+
+        if type(term) is not int or not (
+            1 <= term <= 2**63 - 1
+        ):
+            raise StorageError(
+                "Invalid persisted Raft log term"
+            )
+
+        return term
+
+    def entries_from(
+        self,
+        start_index: int,
+    ) -> list[LogEntry]:
+        """Return ordered log entries from a positive index."""
+
+        self._validate_log_integer(
+            start_index,
+            "Start index",
+            minimum=1,
+        )
+
+        try:
+            rows = self._db.execute(
+                """
+                SELECT log_index, term, command_json
+                FROM raft_log
+                WHERE log_index >= ?
+                ORDER BY log_index ASC
+                """,
+                (start_index,),
+            ).fetchall()
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to read Raft log entries"
+            ) from exc
+
+        entries: list[LogEntry] = []
+
+        for index, term, command_json in rows:
+            try:
+                self._validate_log_integer(
+                    index, "Stored log index", minimum=1
+                )
+
+                self._validate_log_integer(
+                    term, "Stored log term", minimum=1
+                )
+
+                command = Command.model_validate_json(
+                    command_json,
+                    strict=True,
+                )
+
+                entry = LogEntry(
+                    index=index,
+                    term=term,
+                    command=command,
+                )
+
+            except (ValidationError, ValueError) as exc:
+                raise StorageError(
+                    "Invalid persisted Raft log entry"
+                ) from exc
+
+            entries.append(entry)
+
+        return entries
+
+    @staticmethod
+    def _serialize_command(command: Command) -> str:
+        """Serialize a command consistently for durable storage."""
+
+        return json.dumps(
+            command.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+    def append_or_replace(
+        self,
+        prev_index: int,
+        prev_term: int,
+        entries: list[LogEntry],
+    ) -> bool:
+        """Atomically append entries or replace a conflicting suffix."""
+
+        self._validate_log_integer(
+            prev_index, "Previous log index"
+        )
+
+        self._validate_log_integer(
+            prev_term, "Previous log term"
+        )
+
+        if not isinstance(entries, list):
+            raise ValueError("Entries must be a list")
+
+        prepared_entries: list[tuple[int, int, str]] = []
+
+        expected_index = prev_index + 1
+
+        for entry in entries:
+            if not isinstance(entry, LogEntry):
+                raise ValueError("Invalid log entry")
+
+            try:
+                self._validate_log_integer(
+                    entry.index, "Log entry index", minimum=1
+                )
+
+                self._validate_log_integer(
+                    entry.term, "Log entry term", minimum=1
+                )
+
+                validated = LogEntry.model_validate(
+                    entry.model_dump(
+                        mode="python",
+                        warnings=False,
+                    ),
+                    strict=True,
+                )
+
+                command_json = self._serialize_command(
+                    validated.command
+                )
+
+            except (
+                ValidationError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                raise ValueError("Invalid log entry") from exc
+
+            if validated.index != expected_index:
+                raise ValueError(
+                    "Incoming log indices must be contiguous"
+                )
+
+            prepared_entries.append(
+                (
+                    validated.index,
+                    validated.term,
+                    command_json,
+                )
+            )
+
+            expected_index += 1
+
+        if self._db.in_transaction:
+            raise StorageError(
+                "Storage operation requires an independent transaction"
+            )
+
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+
+            try:
+                current = self.load()
+
+                if self.term_at(prev_index) != prev_term:
+                    self._db.execute("ROLLBACK")
+                    return False
+
+                insert_from = len(prepared_entries)
+
+                for position, incoming in enumerate(
+                    prepared_entries
+                ):
+                    index, term, command_json = incoming
+
+                    existing = self._db.execute(
+                        """
+                        SELECT term, command_json
+                        FROM raft_log
+                        WHERE log_index = ?
+                        """,
+                        (index,),
+                    ).fetchone()
+
+                    if existing is None:
+                        if index <= current.last_log_index:
+                            raise StorageError(
+                                "Unexpected gap in persisted Raft log"
+                            )
+
+                        insert_from = position
+                        break
+
+                    existing_term, existing_json = existing
+
+                    if type(existing_term) is not int or not (
+                        1 <= existing_term <= 2**63 - 1
+                    ):
+                        raise StorageError(
+                            "Invalid persisted Raft log term"
+                        )
+
+                    if existing_term == term:
+                        try:
+                            existing_command = (
+                                Command.model_validate_json(
+                                    existing_json,
+                                    strict=True,
+                                )
+                            )
+
+                            normalized_json = (
+                                self._serialize_command(
+                                    existing_command
+                                )
+                            )
+
+                        except (
+                            ValidationError,
+                            ValueError,
+                            TypeError,
+                        ) as exc:
+                            raise StorageError(
+                                "Invalid persisted Raft command"
+                            ) from exc
+
+                        if normalized_json != command_json:
+                            raise StorageError(
+                                "Different commands have the same "
+                                "log index and term"
+                            )
+
+                        continue
+
+                    if index <= current.commit_index:
+                        self._db.execute("ROLLBACK")
+                        return False
+
+                    self._db.execute(
+                        """
+                        DELETE FROM raft_log
+                        WHERE log_index >= ?
+                        """,
+                        (index,),
+                    )
+
+                    insert_from = position
+                    break
+
+                if insert_from < len(prepared_entries):
+                    self._db.executemany(
+                        """
+                        INSERT INTO raft_log (
+                            log_index,
+                            term,
+                            command_json
+                        )
+                        VALUES (?, ?, ?)
+                        """,
+                        prepared_entries[insert_from:],
+                    )
+
+                self._db.execute("COMMIT")
+                return True
+
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to reconcile Raft log"
+            ) from exc
+
+    def persist_commit(self, index: int) -> None:
+        """Atomically persist a valid, non-regressing commit index."""
+
+        self._validate_log_integer(
+            index, "Commit index"
+        )
+
+        if self._db.in_transaction:
+            raise StorageError(
+                "Storage operation requires an independent transaction"
+            )
+
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+
+            try:
+                current = self.load()
+
+                if index < current.commit_index:
+                    raise ValueError(
+                        "Commit index cannot regress"
+                    )
+
+                if index > current.last_log_index:
+                    raise ValueError(
+                        "Commit index cannot exceed the last log index"
+                    )
+
+                if index < current.last_applied:
+                    raise ValueError(
+                        "Commit index cannot be below last applied"
+                    )
+
+                if index > current.commit_index:
+                    entry_count = self._db.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM raft_log
+                        WHERE log_index BETWEEN 1 AND ?
+                        """,
+                        (index,),
+                    ).fetchone()[0]
+
+                    if entry_count != index:
+                        raise StorageError(
+                            "Cannot commit a log with missing entries"
+                        )
+
+                    self.term_at(index)
+
+                    cursor = self._db.execute(
+                        """
+                        UPDATE raft_metadata
+                        SET commit_index = ?
+                        WHERE singleton = 1
+                        """,
+                        (index,),
+                    )
+
+                    if cursor.rowcount != 1:
+                        raise StorageError(
+                            "Commit index update failed"
+                        )
+
+                self._db.execute("COMMIT")
+
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        except sqlite3.Error as exc:
+            raise StorageError(
+                "Failed to persist commit index"
             ) from exc
