@@ -1768,7 +1768,7 @@ def test_sm25_invalid_log_stops_application(
     assert not db.in_transaction
 
 
-# Unsupported commands
+# Invalid read commands
 @pytest.mark.parametrize(
     "command_type",
     [
@@ -1776,7 +1776,7 @@ def test_sm25_invalid_log_stops_application(
         CommandType.READ_REQUEST,
     ],
 )
-def test_sm26_unsupported_command_stops_application(
+def test_sm26_invalid_read_payload_stops_application(
     db, machine, command_type
 ):
     entries = [
@@ -1795,7 +1795,7 @@ def test_sm26_unsupported_command_stops_application(
 
     with pytest.raises(
         StorageError,
-        match="Unsupported command type",
+        match="Invalid read command payload",
     ):
         machine.apply_through(2)
 
@@ -1803,7 +1803,6 @@ def test_sm26_unsupported_command_stops_application(
 
     assert snapshot.commit_index == 2
     assert snapshot.last_applied == 1
-
     assert business_counts(db) == (1, 1)
     assert not db.in_transaction
 
