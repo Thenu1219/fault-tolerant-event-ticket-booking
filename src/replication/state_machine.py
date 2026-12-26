@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from src.common.schemas import (
     BookingRequest,
@@ -16,15 +16,20 @@ from src.replication.storage import SQLiteStore, StorageError
 
 from dataclasses import dataclass
 
+from src.replication.reads import (
+    evaluate_read,
+    load_request_result,
+)
+
 @dataclass(frozen=True)
 class AppliedResult:
-    """Outcome of a successfully applied booking log entry."""
+    """Outcome of a successfully applied Raft log entry."""
 
     log_index: int
     log_term: int
     request_id: str
     outcome_code: str
-    result_data: dict[str, str]
+    result_data: dict[str, JsonValue]
     original_applied_index: int
     replayed: bool
 
@@ -156,6 +161,27 @@ class BookingStateMachine:
                             result_data=result_data,
                             original_applied_index=original_index,
                             replayed=replayed,
+                        )
+
+                    elif entry.command.type in (
+                        CommandType.READ_SEATS,
+                        CommandType.READ_REQUEST,
+                    ):
+                        (
+                            request_id,
+                            outcome,
+                            result_data,
+                            original_index,
+                        ) = evaluate_read(self._db, entry)
+
+                        result = AppliedResult(
+                            log_index=entry.index,
+                            log_term=entry.term,
+                            request_id=request_id,
+                            outcome_code=outcome,
+                            result_data=result_data,
+                            original_applied_index=original_index,
+                            replayed=False,
                         )
 
                     elif entry.command.type == CommandType.NOOP:
@@ -336,78 +362,19 @@ class BookingStateMachine:
         request = self._parse_booking_request(entry.command)
         fingerprint = self._fingerprint(request)
 
-        existing = self._db.execute(
-            """
-            SELECT
-                payload_fingerprint,
-                outcome_code,
-                result_json,
-                applied_index
-            FROM request_results
-            WHERE request_id = ?
-            """,
-            (request.request_id,),
-        ).fetchone()
+        existing = load_request_result(
+            self._db,
+            request.request_id,
+            entry.index,
+        )
 
         if existing is not None:
             (
                 stored_fingerprint,
                 stored_outcome,
-                stored_json,
+                result_data,
                 original_index,
             ) = existing
-
-            if (
-                type(original_index) is not int
-                or not 0 < original_index < entry.index
-            ):
-                raise StorageError(
-                    "Invalid persisted request application index"
-                )
-
-            if (
-                not isinstance(stored_fingerprint, str)
-                or len(stored_fingerprint) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in stored_fingerprint
-                )
-            ):
-                raise StorageError(
-                    "Invalid persisted request fingerprint"
-                )
-
-            if stored_outcome not in (
-                "CONFIRMED",
-                "SEAT_ALREADY_BOOKED",
-                "EVENT_NOT_FOUND",
-                "SEAT_NOT_FOUND",
-            ):
-                raise StorageError(
-                    "Invalid persisted request outcome"
-                )
-
-            try:
-                result_data = json.loads(stored_json)
-            except (TypeError, ValueError) as exc:
-                raise StorageError(
-                    "Invalid persisted request result"
-                ) from exc
-
-            expected_result = {
-                "request_id": request.request_id,
-                "outcome": stored_outcome,
-            }
-
-            if stored_outcome == "CONFIRMED":
-                expected_result["booking_id"] = (
-                    request.request_id
-                )
-
-            if result_data != expected_result:
-                raise StorageError(
-                    "Inconsistent persisted request result"
-                )
 
             if stored_fingerprint != fingerprint:
                 return (
