@@ -132,3 +132,70 @@ class RaftState:
 
         self.role = NodeRole.FOLLOWER
         self.leader_id = None
+
+    def start_election(self) -> int:
+        """Start a new election and durably vote for this node."""
+
+        if not self.available:
+            raise RuntimeError("Raft state is unavailable")
+
+        if self.role == NodeRole.LEADER:
+            raise RuntimeError("Leader cannot start an election")
+
+        if self.current_term >= 2**63 - 1:
+            raise OverflowError("Raft term overflow")
+
+        next_term = self.current_term + 1
+
+        try:
+            self._storage.persist_term_vote(
+                next_term,
+                self.node_id,
+            )
+        except Exception:
+            self.available = False
+            self.role = NodeRole.FOLLOWER
+            self.leader_id = None
+            raise
+
+        self.current_term = next_term
+        self.voted_for = self.node_id
+        self.role = NodeRole.CANDIDATE
+        self.leader_id = None
+
+        return next_term
+
+    def record_vote(self, candidate_id: str) -> bool:
+        """Durably record a vote without voting twice in one term."""
+
+        if not self.available:
+            raise RuntimeError("Raft state is unavailable")
+
+        if (
+            not isinstance(candidate_id, str)
+            or not candidate_id.strip()
+        ):
+            raise ValueError(
+                "Candidate identifier must be a non-empty string"
+            )
+
+        if self.voted_for == candidate_id:
+            return True
+
+        if self.voted_for is not None:
+            return False
+
+        try:
+            self._storage.persist_term_vote(
+                self.current_term,
+                candidate_id,
+            )
+        except Exception:
+            self.available = False
+            self.role = NodeRole.FOLLOWER
+            self.leader_id = None
+            raise
+
+        self.voted_for = candidate_id
+
+        return True
