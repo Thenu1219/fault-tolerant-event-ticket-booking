@@ -14,16 +14,19 @@ from src.common.schemas import (
     Command,
     CommandType,
     LogEntry,
+    NodeRole,
     RequestVote,
     RpcEnvelope,
     VoteResponse,
 )
-from src.ordering.hooks import RpcOrderingHooks
+from src.ordering.hooks import RpcOrderingHooks, InvalidIncomingRpcError
 from src.ordering.persistent_clock import PersistentLamportClock
 from src.ordering.wall_clock import WallClock
 from src.replication.schema import initialize
 from src.replication.storage import SQLiteStore, StorageError
 from src.config import NodeConfig
+from src.consensus.election import ElectionController
+from src.consensus.state import RaftState
 from src.fault_tolerance.transport import (
     InvalidResponseError,
     PeerTransport,
@@ -731,10 +734,10 @@ def test_oh12_restart_continuity(tmp_path):
         assert second_store.load_clock() == 13
 
 
-# OH13: Application wall-clock skew isolation.
+# OH13: RPC hooks do not depend on the application wall clock.
 
 
-def test_oh13_wall_clock_skew_isolation(
+def test_oh13_rpc_hooks_ignore_application_wall_clock(
     hooks, clock, store
 ):
     wall_clock = WallClock(
@@ -774,51 +777,33 @@ def test_oh13_wall_clock_skew_isolation(
 # Additional boundary tests.
 
 
-@pytest.mark.parametrize(
-    "operation",
-    ["stamp", "observe"],
-)
-def test_timestamp_capacity_exhaustion(
-    store, operation
-):
-    maximum = PersistentLamportClock.MAX_TIMESTAMP
-
+@pytest.mark.parametrize("operation", ["stamp", "observe"])
+def test_timestamp_capacity_exhaustion(store, operation):
+    maximum = RpcOrderingHooks.MAX_RPC_TIMESTAMP
     store.persist_clock(maximum - 1)
 
     clock = PersistentLamportClock(store)
+    hooks = RpcOrderingHooks(node_id="node1", clock=clock)
 
-    hooks = RpcOrderingHooks(
-        node_id="node1",
-        clock=clock,
-    )
-
-    # The final representable timestamp remains valid.
     if operation == "stamp":
         envelope = hooks.stamp(make_vote_request())
-
         assert envelope.lamport == maximum
-
+        expected = maximum
     else:
-        hooks.observe(
-            make_incoming_envelope(
-                lamport=maximum - 1
-            )
-        )
+        hooks.observe(make_incoming_envelope(lamport=maximum))
+        expected = maximum + 1
 
-    assert clock.value == maximum
-    assert store.load_clock() == maximum
+    assert clock.value == expected
+    assert store.load_clock() == expected
 
-    # No subsequent event may overflow SQLite's integer capacity.
     with pytest.raises(OverflowError):
         hooks.stamp(make_vote_request())
 
     with pytest.raises(OverflowError):
-        hooks.observe(
-            make_incoming_envelope(lamport=1)
-        )
+        hooks.observe(make_incoming_envelope(lamport=1))
 
-    assert clock.value == maximum
-    assert store.load_clock() == maximum
+    assert clock.value == expected
+    assert store.load_clock() == expected
 
 
 def make_peer_config(tmp_path):
@@ -1361,3 +1346,203 @@ def test_audit_incoming_id_collision(
 
     assert clock.value == 0
     assert store.load_clock() == 0
+
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        PersistentLamportClock.MAX_TIMESTAMP - 1,
+        PersistentLamportClock.MAX_TIMESTAMP,
+        RpcOrderingHooks.MAX_RPC_TIMESTAMP,
+        RpcOrderingHooks.MAX_RPC_TIMESTAMP + 1,
+        RpcOrderingHooks.MAX_REMOTE_LEAD + 1,
+    ],
+)
+def test_review_rejects_excessive_timestamp(
+    hooks, clock, store, remote
+):
+    with pytest.raises(InvalidIncomingRpcError):
+        hooks.observe(make_incoming_envelope(lamport=remote))
+
+    assert clock.value == 0
+    assert store.load_clock() == 0
+    assert hooks.stamp(make_vote_request()).lamport == 1
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_review_remote_lead_boundary(store, delta):
+    local = 10
+    store.persist_clock(local)
+    clock = PersistentLamportClock(store)
+    hooks = RpcOrderingHooks(node_id="node1", clock=clock)
+    remote = local + hooks.MAX_REMOTE_LEAD + delta
+
+    if delta > 0:
+        with pytest.raises(InvalidIncomingRpcError):
+            hooks.observe(make_incoming_envelope(lamport=remote))
+        assert clock.value == local
+        assert store.load_clock() == local
+    else:
+        hooks.observe(make_incoming_envelope(lamport=remote))
+        assert clock.value == remote + 1
+        assert store.load_clock() == remote + 1
+
+
+def test_review_rejected_transport_response_survives_restart(tmp_path):
+    config = make_peer_config(tmp_path)
+    path = tmp_path / "node.db"
+
+    async def handler(request):
+        outbound = RpcEnvelope[RequestVote].model_validate_json(
+            request.content
+        )
+
+        remote = (
+            PersistentLamportClock.MAX_TIMESTAMP - 1
+            if request.url.port == 8002
+            else outbound.lamport + 1
+        )
+
+        return httpx.Response(
+            200,
+            json={
+                "message_id": f"reply-{outbound.message_id}",
+                "sender_id": (
+                    "node2" if request.url.port == 8002 else "node3"
+                ),
+                "correlation_id": outbound.message_id,
+                "lamport": remote,
+                "payload": {"term": 1, "vote_granted": True},
+            },
+        )
+
+    async def execute(hooks, peer_id):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            transport = PeerTransport(
+                config=config,
+                client=client,
+                stamp=hooks.stamp,
+                observe=hooks.observe,
+            )
+
+            return await transport.call(
+                peer_id, "vote", make_vote_request()
+            )
+
+    with closing(sqlite3.connect(path)) as connection:
+        initialize(connection)
+        store = SQLiteStore(connection)
+        clock = PersistentLamportClock(store)
+        hooks = RpcOrderingHooks(node_id="node1", clock=clock)
+
+        with pytest.raises(InvalidResponseError):
+            asyncio.run(execute(hooks, "node2"))
+
+        assert clock.value == 1
+        assert store.load_clock() == 1
+
+    with closing(sqlite3.connect(path)) as connection:
+        initialize(connection)
+        store = SQLiteStore(connection)
+        clock = PersistentLamportClock(store)
+        hooks = RpcOrderingHooks(node_id="node1", clock=clock)
+
+        assert clock.value == 1
+        result = asyncio.run(execute(hooks, "node3"))
+
+        assert result.lamport == 3
+        assert clock.value == 4
+        assert store.load_clock() == 4
+
+
+def test_review_last_emitted_timestamp_is_acceptable(tmp_path, store):
+    maximum = RpcOrderingHooks.MAX_RPC_TIMESTAMP
+    store.persist_clock(maximum - 1)
+    clock = PersistentLamportClock(store)
+    hooks = RpcOrderingHooks(node_id="node1", clock=clock)
+    outgoing = hooks.stamp(make_vote_request())
+
+    assert outgoing.lamport == maximum
+
+    with closing(sqlite3.connect(tmp_path / "peer.db")) as connection:
+        initialize(connection)
+        peer_store = SQLiteStore(connection)
+        peer_store.persist_clock(maximum - 1)
+        peer_clock = PersistentLamportClock(peer_store)
+        peer_hooks = RpcOrderingHooks(node_id="node2", clock=peer_clock)
+        peer_hooks.observe(outgoing)
+
+        assert peer_clock.value == maximum + 1
+        assert peer_store.load_clock() == maximum + 1
+
+
+def test_review_invalid_peer_does_not_disable_election(
+    tmp_path, hooks, clock, store
+):
+    class Timers:
+        def reset_election(self, token):
+            pass
+
+        def cancel_election(self):
+            pass
+
+        def schedule_heartbeat(self, token):
+            pass
+
+        def cancel_heartbeat(self):
+            pass
+
+    state = RaftState("node1", store)
+    state.restore(store.load())
+
+    async def handler(request):
+        outbound = RpcEnvelope[RequestVote].model_validate_json(
+            request.content
+        )
+
+        bad_peer = request.url.port == 8002
+
+        return httpx.Response(
+            200,
+            json={
+                "message_id": f"reply-{outbound.message_id}",
+                "sender_id": "node2" if bad_peer else "node3",
+                "correlation_id": outbound.message_id,
+                "lamport": (
+                    PersistentLamportClock.MAX_TIMESTAMP - 1
+                    if bad_peer else outbound.lamport + 1
+                ),
+                "payload": {
+                    "term": outbound.payload.term,
+                    "vote_granted": True,
+                },
+            },
+        )
+
+    async def execute():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            config = make_peer_config(tmp_path)
+            transport = PeerTransport(
+                config=config,
+                client=client,
+                stamp=hooks.stamp,
+                observe=hooks.observe,
+            )
+            controller = ElectionController(
+                config, state, store, transport, Timers()
+            )
+            token = await controller.arm_election()
+            await controller.on_timeout(token)
+
+    asyncio.run(execute())
+
+    assert state.available is True
+    assert state.role == NodeRole.LEADER
+    assert state.current_term == 1
+    assert clock.value >= 3
+    assert store.load_clock() == clock.value

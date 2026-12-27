@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from uuid import uuid4
+
 from pydantic import BaseModel
 
 from src.common.schemas import (
@@ -11,6 +12,7 @@ from src.common.schemas import (
     RpcEnvelope,
     VoteResponse,
 )
+from src.fault_tolerance.transport import InvalidResponseError
 from src.ordering.persistent_clock import PersistentLamportClock
 
 
@@ -58,6 +60,10 @@ def _reject_unknown_model_fields(value: object) -> None:
             _reject_unknown_model_fields(item)
 
 
+class InvalidIncomingRpcError(InvalidResponseError, ValueError):
+    """Reject invalid peer data without declaring local storage failure."""
+
+
 class RpcOrderingHooks:
     """Connect peer RPC events to a node's persistent logical clock.
 
@@ -65,6 +71,14 @@ class RpcOrderingHooks:
     persistent Lamport clock per node. An injected message ID factory
     must generate globally unique identifiers.
     """
+
+    # Keep RPC timestamps well below the durable SQLite limit.
+    # Reserve one additional logical tick for a received RPC.
+    MAX_RPC_TIMESTAMP = 2**53 - 2
+
+    # Reject implausibly large jumps from a peer. This is a deployment
+    # policy: a peer farther ahead requires explicit recovery guidance.
+    MAX_REMOTE_LEAD = 10**9
 
     def __init__(
         self,
@@ -134,6 +148,9 @@ class RpcOrderingHooks:
             extra="forbid",
         )
 
+        if self._clock.value >= self.MAX_RPC_TIMESTAMP:
+            raise OverflowError("RPC timestamp capacity exhausted")
+
         # Persist the logical send event before returning the envelope.
         timestamp = self._clock.send()
 
@@ -141,8 +158,10 @@ class RpcOrderingHooks:
             update={"lamport": timestamp}
         )
 
-    def observe(self, envelope: RpcEnvelope) -> None:
-        """Observe and persist a valid incoming RPC timestamp."""
+    def _validate_incoming(
+        self, envelope: RpcEnvelope
+    ) -> RpcEnvelope:
+        """Validate remote input without accessing the local clock."""
 
         if not isinstance(envelope, RpcEnvelope):
             raise ValueError("Invalid RPC envelope")
@@ -188,12 +207,28 @@ class RpcOrderingHooks:
         if validated.message_id == validated.correlation_id:
             raise ValueError("Message ID must differ from correlation ID")
 
-        # Reject timestamps that cannot be advanced durably.
-        if (
-            validated.lamport
-            >= PersistentLamportClock.MAX_TIMESTAMP
-        ):
-            raise ValueError("Invalid remote Lamport timestamp")
+        if validated.lamport > self.MAX_RPC_TIMESTAMP:
+            raise ValueError("Remote timestamp exceeds RPC limit")
 
-        # Reuse the existing durable Lamport receive operation.
+        return validated
+
+    def observe(self, envelope: RpcEnvelope) -> None:
+        """Observe and persist a valid incoming RPC timestamp."""
+
+        try:
+            validated = self._validate_incoming(envelope)
+        except ValueError as exc:
+            raise InvalidIncomingRpcError(str(exc)) from exc
+
+        local = self._clock.value
+
+        if validated.lamport > local + self.MAX_REMOTE_LEAD:
+            raise InvalidIncomingRpcError(
+                "Remote timestamp exceeds allowed clock lead"
+            )
+
+        if local >= self.MAX_RPC_TIMESTAMP:
+            raise OverflowError("RPC timestamp capacity exhausted")
+
+        # Do not catch local persistence or clock exhaustion failures.
         self._clock.receive(validated.lamport)
