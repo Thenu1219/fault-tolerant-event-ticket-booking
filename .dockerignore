@@ -1,0 +1,42 @@
+# Allow only required runtime inputs, not the whole repository.
+# This also excludes root-level Git history, virtual environments, tests,
+# caches, database files, local data, backup archives and patch artifacts.
+**
+!requirements.txt
+!src
+!src/**
+
+# Exclude generated/local artifacts even if placed inside src.
+**/.git
+**/.venv
+**/venv
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/*.py[cod]
+**/.coverage*
+**/.env
+**/.env.*
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*-wal
+**/*-shm
+**/*-journal
+**/data
+**/node-data
+**/backup
+**/backups
+**/tmp
+**/temp
+**/*.bak
+**/*.old
+**/*.tmp
+**/*.log
+**/*.zip
+**/*.tar
+**/*.gz
+**/*.7z
+**/*.patch
+**/*.diff
