@@ -1,0 +1,53 @@
+# Standalone fixed-membership deployment; use the project name in README.
+x-node: &node
+  image: ftb-node:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  # Process liveness only, not Raft/quorum readiness.
+  healthcheck:
+    test: ["CMD", "python", "-c", "import json, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); assert r.status == 200 and json.load(r) == {'status': 'ok'}"]
+    interval: 5s
+    timeout: 5s
+    retries: 6
+    start_period: 5s
+
+x-node-environment: &node-environment
+  CLUSTER_MEMBERS: '{"node1":"http://node1:8000","node2":"http://node2:8000","node3":"http://node3:8000"}'
+  DB_PATH: /data/node.sqlite3
+
+services:
+  node1:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: node1
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - node1-data:/data
+
+  node2:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: node2
+    ports:
+      - "127.0.0.1:8002:8000"
+    volumes:
+      - node2-data:/data
+
+  node3:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: node3
+    ports:
+      - "127.0.0.1:8003:8000"
+    volumes:
+      - node3-data:/data
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

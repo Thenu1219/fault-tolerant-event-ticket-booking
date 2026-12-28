@@ -65,3 +65,275 @@ Stop the server using Ctrl+C and execute:
 ```powershell
 python -m pytest -v
 ```
+
+## Docker Compose deployment foundation
+
+The same Python 3.12 image runs one Uvicorn worker per node. Each node has its
+own process, configuration and named storage volume. This is a deployment
+foundation: `GET /health` proves **process liveness only**. Live Raft startup,
+incoming internal RPC handlers, SQLite initialization/replay and booking
+endpoints are not wired into this application yet. Container liveness does not
+demonstrate leader election, quorum, failover or booking consistency.
+
+### Docker prerequisites
+
+- Docker Desktop with Linux containers (or Docker Engine with the Compose v2
+  plugin).
+- Git and PowerShell for the verification commands.
+- Host ports 8001–8005 available on loopback.
+
+Run from the repository root:
+
+```powershell
+docker version
+docker compose version
+docker info
+```
+
+Check that the Docker server is reachable and reports Linux containers.
+The image installs the existing `requirements.txt` pins without changes.
+Builds require access to the base-image registry and configured Python package
+index. Resolve installation or daemon errors before continuing.
+
+### Cluster layouts
+
+| Node | Internal URL | Host health URL |
+| --- | --- | --- |
+| node1 | http://node1:8000 | http://localhost:8001/health |
+| node2 | http://node2:8000 | http://localhost:8002/health |
+| node3 | http://node3:8000 | http://localhost:8003/health |
+| node4 (five only) | http://node4:8000 | http://localhost:8004/health |
+| node5 (five only) | http://node5:8000 | http://localhost:8005/health |
+
+The three-node project (`ftb-dev`) has configured quorum 2. The standalone
+five-node project (`ftb-five`) has configured quorum 3. Internal peer URLs use
+service DNS, not host-published ports, and all services listen on port 8000.
+Host ports bind to `127.0.0.1`. All nodes in a given cluster use the same fixed
+membership and their own volume mounted at `/data`, with
+`DB_PATH=/data/node.sqlite3`. The actual database file is not created by the
+current liveness-only app. The entire directory is persistent so future SQLite
+database, WAL and SHM files can remain together.
+
+The projects use distinct project-scoped networks and named volumes but
+intentionally overlap host ports. Run **only one full cluster at a time** on
+this machine. Use the exact project and file flags below for every command.
+Do not change membership when stopping one node.
+
+### 1. Build and inspect the image
+
+```powershell
+docker build -t ftb-node:local .
+docker run --rm --entrypoint python ftb-node:local --version
+docker run --rm --entrypoint python ftb-node:local -m pip check
+docker image inspect ftb-node:local --format '{{json .Config.Cmd}} {{.Config.User}}'
+docker run --rm --entrypoint python ftb-node:local -c "from pathlib import Path; import os; assert os.geteuid() == 10001; root=Path('/app'); assert {p.name for p in root.iterdir()}=={'requirements.txt','src'}; assert all(p.suffix=='.py' for p in (root/'src').rglob('*') if p.is_file()); print('Only required runtime files found')"
+```
+
+Expect Python 3.12, no broken requirements, the single-worker command without
+reload, and user 10001:10001. The final command inspects application image
+contents; the Dockerfile copies only requirements and source, and
+`.dockerignore` excludes local/sensitive artifacts from the build context.
+
+### 2. Start one cluster
+
+Three-node development deployment:
+
+```powershell
+docker compose -p ftb-dev -f docker-compose.yml config
+docker compose -p ftb-dev -f docker-compose.yml up --build -d
+docker compose -p ftb-dev -f docker-compose.yml ps
+docker compose -p ftb-dev -f docker-compose.yml logs --tail 50
+```
+
+Before switching to the five-node configuration, stop the development
+deployment normally:
+
+```powershell
+docker compose -p ftb-dev -f docker-compose.yml down
+```
+
+Five-node demonstration deployment:
+
+```powershell
+docker compose -p ftb-five -f docker-compose.five.yml config
+docker compose -p ftb-five -f docker-compose.five.yml up --build -d
+docker compose -p ftb-five -f docker-compose.five.yml ps
+docker compose -p ftb-five -f docker-compose.five.yml logs --tail 50
+```
+
+Run the following verification for the chosen running deployment before
+switching clusters. The five-node file is complete by itself, not an override.
+
+### 3. Verify real service configuration, health and storage
+
+Set the matching project, file and size in the current PowerShell session:
+
+```powershell
+# Three-node deployment:
+$project = 'ftb-dev'
+$composeFile = 'docker-compose.yml'
+$size = 3
+
+# For the five-node deployment, use these values instead:
+# $project = 'ftb-five'
+# $composeFile = 'docker-compose.five.yml'
+# $size = 5
+```
+
+Use a bounded health check so startup is not mistaken for failure:
+
+```powershell
+function Wait-FtbHealth {
+    param([int]$Port)
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        try {
+            $r = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3
+            if ($r.status -eq 'ok') {
+                Write-Host "Port $Port health OK"
+                return
+            }
+        } catch {}
+        if ($attempt -lt 30) { Start-Sleep -Seconds 1 }
+    }
+    throw "Health check failed on port $Port"
+}
+1..$size | ForEach-Object { Wait-FtbHealth (8000 + $_) }
+```
+
+Check each container's real NodeConfig and inspect its actual mount:
+
+```powershell
+$configProbe = "import sys; from pathlib import Path; import tempfile; from src.config import load_config; n=int(sys.argv[1]); i=int(sys.argv[2]); c=load_config(); expected={f'node{j}':f'http://node{j}:8000' for j in range(1,n+1)}; assert c.node_id == f'node{i}' and c.cluster_members == expected and c.cluster_size == n and c.quorum_size == n//2+1 and c.db_path == Path('/data/node.sqlite3'); assert (c.heartbeat_interval_ms,c.election_timeout_min_ms,c.election_timeout_max_ms,c.rpc_timeout_ms)==(150,750,1500,300); f=tempfile.TemporaryFile(dir=c.db_path.parent); f.write(b'ok'); f.flush(); f.seek(0); assert f.read()==b'ok'; f.close(); print(c.model_dump_json(), 'quorum=', c.quorum_size, 'volume writable')"
+$volumeNames = @()
+1..$size | ForEach-Object {
+    $i = $_
+    docker compose -p $project -f $composeFile exec -T "node$i" python -c $configProbe $size $i
+    if ($LASTEXITCODE -ne 0) { throw "NodeConfig failed for node$i" }
+    $id = docker compose -p $project -f $composeFile ps -q "node$i"
+    if ($LASTEXITCODE -ne 0 -or -not $id) { throw "Missing node$i container" }
+    $mounts = docker inspect $id --format '{{json .Mounts}}' | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "Inspect failed for node$i" }
+    $mount = @($mounts | Where-Object { $_.Destination -eq '/data' })
+    if ($mount.Count -ne 1 -or $mount[0].Type -ne 'volume' -or -not $mount[0].RW -or $mount[0].Name -ne "${project}_node$i-data") {
+        throw "Invalid /data mount for node$i"
+    }
+    $volumeNames += $mount[0].Name
+    $mount[0] | Format-List Name, Source, Destination, RW
+}
+if (@($volumeNames | Select-Object -Unique).Count -ne $size) {
+    throw "Volumes are not independent"
+}
+```
+
+Check internal HTTP connectivity from every node to every other node:
+
+```powershell
+$peerProbe = "import urllib.request,json,sys; from src.config import load_config; c=load_config(); peers=c.peers; responses={p:json.load(urllib.request.urlopen(u+'/health',timeout=5)) for p,u in peers.items()}; assert all(v=={'status':'ok'} for v in responses.values()); print(c.node_id,responses)"
+1..$size | ForEach-Object {
+    docker compose -p $project -f $composeFile exec -T "node$_" python -c $peerProbe
+    if ($LASTEXITCODE -ne 0) { throw "Internal HTTP check failed for node$_" }
+}
+```
+
+The mount names must be distinct within each cluster and start with the
+correct project name. The same logical volume keys in the other Compose file
+resolve to separate project-scoped volumes.
+
+### 4. Verify isolated stop, restart and recreation
+
+Run only on a disposable development/demo deployment that you own. Use a fresh
+marker identifier for each run, not a real database or booking record.
+
+```powershell
+$probe = [guid]::NewGuid().ToString('N')
+$writeProbe = "import sys,os; from pathlib import Path; p=Path(os.environ['DB_PATH']).parent/('.ftb019-volume-probe-'+sys.argv[1]); p.touch(exist_ok=False); p.write_text(sys.argv[1]); print(p)"
+$absentProbe = "import sys,os; from pathlib import Path; assert not (Path(os.environ['DB_PATH']).parent/('.ftb019-volume-probe-'+sys.argv[1])).exists(); print('marker absent')"
+$readProbe = "import sys,os; from pathlib import Path; p=Path(os.environ['DB_PATH']).parent/('.ftb019-volume-probe-'+sys.argv[1]); assert p.read_text()==sys.argv[1]; print('marker retained')"
+
+docker compose -p $project -f $composeFile exec -T node2 python -c $writeProbe $probe
+if ($LASTEXITCODE -ne 0) { throw "Marker creation failed" }
+1..$size | Where-Object { $_ -ne 2 } | ForEach-Object {
+    docker compose -p $project -f $composeFile exec -T "node$_" python -c $absentProbe $probe
+    if ($LASTEXITCODE -ne 0) { throw "Volume isolation failed for node$_" }
+}
+
+$stoppedId = docker compose -p $project -f $composeFile ps -q node2
+if ($LASTEXITCODE -ne 0 -or -not $stoppedId) { throw "Missing node2 container" }
+docker compose -p $project -f $composeFile stop node2
+if ($LASTEXITCODE -ne 0) { throw "Stop failed" }
+$running = docker inspect $stoppedId --format '{{.State.Running}}'
+if ($LASTEXITCODE -ne 0 -or $running -ne 'false') { throw "Node2 is not stopped" }
+docker compose -p $project -f $composeFile ps -a
+1..$size | Where-Object { $_ -ne 2 } | ForEach-Object {
+    Wait-FtbHealth (8000 + $_)
+}
+$node2Responds = $false
+try {
+    Invoke-WebRequest -Uri 'http://127.0.0.1:8002/health' -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop | Out-Null
+    $node2Responds = $true
+} catch { Write-Host "Stopped node2 health unavailable" }
+if ($node2Responds) { throw "Stopped node2 still responds" }
+# Membership must not change when node2 is stopped.
+1..$size | Where-Object { $_ -ne 2 } | ForEach-Object {
+    docker compose -p $project -f $composeFile exec -T "node$_" python -c $configProbe $size $_
+    if ($LASTEXITCODE -ne 0) { throw "Membership check failed" }
+}
+
+docker compose -p $project -f $composeFile start node2
+if ($LASTEXITCODE -ne 0) { throw "Start failed" }
+Wait-FtbHealth 8002
+docker compose -p $project -f $composeFile exec -T node2 python -c $readProbe $probe
+if ($LASTEXITCODE -ne 0) { throw "Restart persistence failed" }
+
+$oldNode2 = docker compose -p $project -f $composeFile ps -q node2
+docker compose -p $project -f $composeFile up -d --no-deps --force-recreate --no-build node2
+if ($LASTEXITCODE -ne 0) { throw "Recreation failed" }
+Wait-FtbHealth 8002
+$newNode2 = docker compose -p $project -f $composeFile ps -q node2
+if (-not $oldNode2 -or -not $newNode2 -or $oldNode2 -eq $newNode2) {
+    throw "Node2 container was not replaced"
+}
+docker compose -p $project -f $composeFile exec -T node2 python -c $readProbe $probe
+if ($LASTEXITCODE -ne 0) { throw "Recreation persistence failed" }
+1..$size | Where-Object { $_ -ne 2 } | ForEach-Object {
+    docker compose -p $project -f $composeFile exec -T "node$_" python -c $absentProbe $probe
+    if ($LASTEXITCODE -ne 0) { throw "Volume isolation failed after recreation" }
+    Wait-FtbHealth (8000 + $_)
+}
+```
+
+Record actual output, including the container recreation and retained marker.
+Only after recording evidence, remove the marker from node2:
+
+```powershell
+$removeProbe = "import sys,os; from pathlib import Path; p=Path(os.environ['DB_PATH']).parent/('.ftb019-volume-probe-'+sys.argv[1]); assert p.read_text()==sys.argv[1]; p.unlink(); print('marker removed')"
+docker compose -p $project -f $composeFile exec -T node2 python -c $removeProbe $probe
+if ($LASTEXITCODE -ne 0) { throw "Marker cleanup failed" }
+```
+
+Keep the probe identifier if a check fails so only that disposable marker can
+be recovered/removed. These commands demonstrate volume persistence and
+independent process control, not replay of committed bookings or Raft failover.
+
+### 5. Logs, normal shutdown and repeat runs
+
+```powershell
+docker compose -p $project -f $composeFile logs --tail 50
+docker compose -p $project -f $composeFile down
+```
+
+Normal `down` retains named volumes. Do not use `down -v`, delete database
+files, or prune volumes to switch configurations. New named volumes inherit
+the image's writable `/data` directory for the non-root runtime user.
+If an existing volume has incompatible ownership, inspect and coordinate a
+scoped migration; do not silently change or remove its contents.
+
+Repeat the checks for the other deployment using its own flags. To reproduce a
+run, use the same project and file names; its volumes remain independent of
+the other project. After both deployments are stopped, run the existing host
+Python regression:
+
+```powershell
+python -m pytest -q
+python -m pip check
+```
