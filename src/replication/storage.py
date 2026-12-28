@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pydantic import ValidationError
 
 from src.common.schemas import Command, LogEntry
+from src.replication.commands import validate_command
 
 
 class StorageError(RuntimeError):
@@ -365,6 +366,7 @@ class SQLiteStore:
                 command = Command.model_validate_json(
                     command_json,
                     strict=True,
+                    extra="forbid",
                 )
 
                 entry = LogEntry(
@@ -437,6 +439,8 @@ class SQLiteStore:
                     strict=True,
                 )
 
+                validate_command(validated.command)
+
                 command_json = self._serialize_command(
                     validated.command
                 )
@@ -479,6 +483,21 @@ class SQLiteStore:
                     self._db.execute("ROLLBACK")
                     return False
 
+                previous_term = prev_term
+
+                for _, entry_term, _ in prepared_entries:
+                    if entry_term > current.current_term:
+                        raise ValueError(
+                            "Log entry term exceeds current Raft term"
+                        )
+
+                    if entry_term < previous_term:
+                        raise ValueError(
+                            "Incoming log terms must be non-decreasing"
+                        )
+
+                    previous_term = entry_term
+
                 insert_from = len(prepared_entries)
 
                 for position, incoming in enumerate(
@@ -519,6 +538,7 @@ class SQLiteStore:
                                 Command.model_validate_json(
                                     existing_json,
                                     strict=True,
+                                    extra="forbid",
                                 )
                             )
 

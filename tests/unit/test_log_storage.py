@@ -22,7 +22,12 @@ def db(tmp_path):
 
 @pytest.fixture
 def store(db):
-    return SQLiteStore(db)
+    storage = SQLiteStore(db)
+
+    # Establish a valid current term for normal log operations.
+    storage.persist_term_vote(3, None)
+
+    return storage
 
 
 def make_entry(index, term):
@@ -366,8 +371,13 @@ def test_lg18_reject_same_index_term_different_command(
         index=1,
         term=1,
         command=Command(
-            type=CommandType.NOOP,
-            payload={"different": True},
+            type=CommandType.BOOK,
+            payload={
+                "request_id": "req-conflict",
+                "client_id": "client-1",
+                "event_id": "event-1",
+                "seat_id": "A01",
+            },
         ),
     )
 
@@ -737,3 +747,329 @@ def test_reject_commit_with_missing_log_entries(
 
     assert store.load().commit_index == 0
     assert not db.in_transaction
+
+
+# FTB-018: Durable log term safety
+def assert_rejected_without_changes(
+    db,
+    store,
+    prev_index,
+    prev_term,
+    entries,
+    message,
+):
+    """Verify that invalid appends leave durable state unchanged."""
+
+    snapshot_before = store.load()
+
+    rows_before = db.execute(
+        """
+        SELECT log_index, term, command_json
+        FROM raft_log
+        ORDER BY log_index
+        """
+    ).fetchall()
+
+    changes_before = db.total_changes
+
+    with pytest.raises(ValueError, match=message):
+        store.append_or_replace(
+            prev_index,
+            prev_term,
+            entries,
+        )
+
+    rows_after = db.execute(
+        """
+        SELECT log_index, term, command_json
+        FROM raft_log
+        ORDER BY log_index
+        """
+    ).fetchall()
+
+    assert rows_after == rows_before
+    assert store.load() == snapshot_before
+    assert db.total_changes == changes_before
+    assert not db.in_transaction
+
+
+def test_sr01_reject_future_term_on_fresh_database(db):
+    store = SQLiteStore(db)
+
+    assert store.load().current_term == 0
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=0,
+        prev_term=0,
+        entries=[make_entry(1, 3)],
+        message="Log entry term exceeds current Raft term",
+    )
+
+    assert store.entries_from(1) == []
+    assert store.load().current_term == 0
+
+
+def test_sr02_reject_descending_batch(db, store):
+    entries = [
+        make_entry(1, 3),
+        make_entry(2, 1),
+    ]
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=0,
+        prev_term=0,
+        entries=entries,
+        message="Incoming log terms must be non-decreasing",
+    )
+
+    assert store.entries_from(1) == []
+
+
+def test_sr02_reject_descending_term_after_prefix(db, store):
+    original = [make_entry(1, 3)]
+
+    assert store.append_or_replace(
+        0, 0, original
+    )
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=1,
+        prev_term=3,
+        entries=[make_entry(2, 1)],
+        message="Incoming log terms must be non-decreasing",
+    )
+
+    assert store.entries_from(1) == original
+
+
+@pytest.mark.parametrize(
+    "invalid_term, message",
+    [
+        (
+            4,
+            "Log entry term exceeds current Raft term",
+        ),
+        (
+            1,
+            "Incoming log terms must be non-decreasing",
+        ),
+    ],
+)
+def test_sr07_invalid_batch_preserves_existing_suffix(
+    db,
+    store,
+    invalid_term,
+    message,
+):
+    original = [
+        make_entry(1, 1),
+        make_entry(2, 1),
+        make_entry(3, 2),
+    ]
+
+    assert store.append_or_replace(
+        0, 0, original
+    )
+
+    store.persist_commit(1)
+
+    replacement = [
+        make_entry(2, 2),
+        make_entry(3, invalid_term),
+    ]
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=1,
+        prev_term=1,
+        entries=replacement,
+        message=message,
+    )
+
+    assert store.entries_from(1) == original
+    assert store.load().commit_index == 1
+
+
+def test_sr02_accept_equal_and_increasing_terms(store):
+    original = [
+        make_entry(1, 1),
+        make_entry(2, 1),
+        make_entry(3, 2),
+    ]
+
+    assert store.append_or_replace(
+        0, 0, original
+    )
+
+    additional = [
+        make_entry(4, 2),
+        make_entry(5, 3),
+    ]
+
+    assert store.append_or_replace(
+        3, 2, additional
+    )
+
+    assert store.entries_from(1) == original + additional
+
+    snapshot = store.load()
+
+    assert snapshot.current_term == 3
+    assert snapshot.last_log_index == 5
+    assert snapshot.last_log_term == 3
+    assert snapshot.commit_index == 0
+    assert snapshot.last_applied == 0
+
+
+def test_sr01_maximum_supported_log_term(store):
+    maximum_term = 2**63 - 1
+
+    store.persist_term_vote(maximum_term, None)
+
+    entry = make_entry(1, maximum_term)
+
+    assert store.append_or_replace(0, 0, [entry])
+
+    snapshot = store.load()
+
+    assert snapshot.current_term == maximum_term
+    assert snapshot.last_log_term == maximum_term
+    assert store.entries_from(1) == [entry]
+
+
+# FTB-018: Durable command admission safety
+
+
+@pytest.mark.parametrize(
+    "command_type, payload",
+    [
+        (CommandType.BOOK, {}),
+        (CommandType.READ_SEATS, {}),
+        (CommandType.READ_REQUEST, {}),
+        (CommandType.NOOP, {"unexpected": True}),
+    ],
+)
+def test_sr04_sr05_sr06_invalid_command_not_persisted(
+    db,
+    store,
+    command_type,
+    payload,
+):
+    entry = LogEntry(
+        index=1,
+        term=1,
+        command=Command(
+            type=command_type,
+            payload=payload,
+        ),
+    )
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=0,
+        prev_term=0,
+        entries=[entry],
+        message="Invalid log entry",
+    )
+
+    assert store.entries_from(1) == []
+
+
+@pytest.mark.parametrize(
+    "command_type, payload",
+    [
+        (CommandType.BOOK, {}),
+        (CommandType.READ_SEATS, {}),
+        (CommandType.READ_REQUEST, {}),
+        (CommandType.NOOP, {"unexpected": True}),
+    ],
+)
+def test_sr07_invalid_command_rejects_entire_fresh_batch(
+    db,
+    store,
+    command_type,
+    payload,
+):
+    entries = [
+        make_entry(1, 1),
+        LogEntry(
+            index=2,
+            term=1,
+            command=Command(
+                type=command_type,
+                payload=payload,
+            ),
+        ),
+    ]
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=0,
+        prev_term=0,
+        entries=entries,
+        message="Invalid log entry",
+    )
+
+    assert store.entries_from(1) == []
+
+
+@pytest.mark.parametrize(
+    "command_type, payload",
+    [
+        (CommandType.BOOK, {}),
+        (CommandType.READ_SEATS, {}),
+        (CommandType.READ_REQUEST, {}),
+        (CommandType.NOOP, {"unexpected": True}),
+    ],
+)
+def test_sr07_invalid_command_preserves_existing_suffix(
+    db,
+    store,
+    command_type,
+    payload,
+):
+    original = [
+        make_entry(1, 1),
+        make_entry(2, 1),
+        make_entry(3, 1),
+    ]
+
+    assert store.append_or_replace(
+        0, 0, original
+    )
+
+    store.persist_commit(1)
+
+    replacement = [
+        make_entry(2, 2),
+        LogEntry(
+            index=3,
+            term=2,
+            command=Command(
+                type=command_type,
+                payload=payload,
+            ),
+        ),
+    ]
+
+    assert_rejected_without_changes(
+        db=db,
+        store=store,
+        prev_index=1,
+        prev_term=1,
+        entries=replacement,
+        message="Invalid log entry",
+    )
+
+    assert store.entries_from(1) == original
+    assert store.load().commit_index == 1
+    assert store.load().last_applied == 0

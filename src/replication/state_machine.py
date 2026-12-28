@@ -12,6 +12,10 @@ from src.common.schemas import (
     CommandType,
     LogEntry,
 )
+from src.replication.commands import (
+    parse_booking_request,
+    validate_command,
+)
 from src.replication.storage import SQLiteStore, StorageError
 
 from dataclasses import dataclass
@@ -89,6 +93,7 @@ class BookingStateMachine:
             command = Command.model_validate_json(
                 command_json,
                 strict=True,
+                extra="forbid",
             )
 
             return LogEntry(
@@ -185,7 +190,11 @@ class BookingStateMachine:
                         )
 
                     elif entry.command.type == CommandType.NOOP:
-                        pass
+                        try:
+                            validate_command(entry.command)
+
+                        except ValueError as exc:
+                            raise StorageError(str(exc)) from exc
 
                     else:
                         raise StorageError(
@@ -229,19 +238,11 @@ class BookingStateMachine:
     def _parse_booking_request(command: Command) -> BookingRequest:
         """Validate the business payload of a BOOK command."""
 
-        if command.type != CommandType.BOOK:
-            raise StorageError("Expected a BOOK command")
-
         try:
-            return BookingRequest.model_validate(
-                command.payload,
-                strict=True,
-                extra="forbid",
-            )
-        except ValidationError as exc:
-            raise StorageError(
-                "Invalid booking command payload"
-            ) from exc
+            return parse_booking_request(command)
+
+        except ValueError as exc:
+            raise StorageError(str(exc)) from exc
 
     @staticmethod
     def _fingerprint(request: BookingRequest) -> str:

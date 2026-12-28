@@ -1785,13 +1785,29 @@ def test_sm26_invalid_read_payload_stops_application(
             index=2,
             term=1,
             command=Command(
-                type=command_type,
+                type=CommandType.NOOP,
                 payload={},
             ),
         ),
     ]
 
     add_committed_entries(db, entries, 2)
+
+    invalid_command = Command(
+        type=command_type,
+        payload={},
+    )
+
+    # Simulate corruption of an already committed log entry.
+    with db:
+        db.execute(
+            """
+            UPDATE raft_log
+            SET command_json = ?
+            WHERE log_index = 2
+            """,
+            (invalid_command.model_dump_json(),),
+        )
 
     with pytest.raises(
         StorageError,
@@ -1944,3 +1960,47 @@ def test_corrupted_durable_outcome_fails_closed(
 
     assert snapshot.commit_index == 2
     assert snapshot.last_applied == 1
+
+
+def test_sr06_corrupt_noop_stops_application(db, machine):
+    entries = [
+        make_booking_entry(1),
+        LogEntry(
+            index=2,
+            term=1,
+            command=Command(
+                type=CommandType.NOOP,
+                payload={},
+            ),
+        ),
+    ]
+
+    add_committed_entries(db, entries, 2)
+
+    invalid_command = Command(
+        type=CommandType.NOOP,
+        payload={"unexpected": True},
+    )
+
+    with db:
+        db.execute(
+            """
+            UPDATE raft_log
+            SET command_json = ?
+            WHERE log_index = 2
+            """,
+            (invalid_command.model_dump_json(),),
+        )
+
+    with pytest.raises(
+        StorageError,
+        match="Invalid NOOP command payload",
+    ):
+        machine.apply_through(2)
+
+    snapshot = SQLiteStore(db).load()
+
+    assert snapshot.commit_index == 2
+    assert snapshot.last_applied == 1
+    assert business_counts(db) == (1, 1)
+    assert not db.in_transaction

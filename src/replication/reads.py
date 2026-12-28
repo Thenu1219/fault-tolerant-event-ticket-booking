@@ -6,6 +6,7 @@ import sqlite3
 from pydantic import JsonValue
 
 from src.common.schemas import Command, CommandType, LogEntry
+from src.replication.commands import parse_read_payload
 from src.replication.storage import StorageError
 
 
@@ -18,21 +19,11 @@ def _parse_read_payload(
 ) -> tuple[str, str]:
     """Validate the invocation ID and target identifier."""
 
-    payload = command.payload
+    try:
+        return parse_read_payload(command, target_field)
 
-    if set(payload) != {"request_id", target_field}:
-        raise StorageError("Invalid read command payload")
-
-    request_id = payload["request_id"]
-    target_id = payload[target_field]
-
-    if not isinstance(request_id, str) or not request_id.strip():
-        raise StorageError("Invalid read invocation identifier")
-
-    if not isinstance(target_id, str) or not target_id.strip():
-        raise StorageError("Invalid read target identifier")
-
-    return request_id, target_id
+    except ValueError as exc:
+        raise StorageError(str(exc)) from exc
 
 
 def _read_seats(
