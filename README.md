@@ -43,12 +43,27 @@ python -m pip check
 
 ### 4. Run the application
 
+Start three separate PowerShell terminals in the repository root with the virtual
+environment active. In each, run the following configuration, changing
+`$nodeNumber` to 1, 2 or 3 respectively. Keep membership identical;
+each node needs its own database and port.
+
 ```powershell
-python -m uvicorn src.main:app --host 127.0.0.1 --port 8000
+$nodeNumber = 1
+$env:NODE_ID = "node$nodeNumber"
+$env:CLUSTER_MEMBERS = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003"}'
+$env:DB_PATH = Join-Path $env:LOCALAPPDATA "FTB/local/node$nodeNumber.sqlite3"
+python -m uvicorn src.main:app --host 127.0.0.1 --port (8000 + $nodeNumber) --workers 1
 ```
 
-- Health endpoint: http://127.0.0.1:8000/health
-- Swagger API documentation: http://127.0.0.1:8000/docs
+- Health endpoint (node1): http://127.0.0.1:8001/health
+- Local Raft status (node1): http://127.0.0.1:8001/cluster/status
+- Swagger API documentation (node1): http://127.0.0.1:8001/docs
+
+Live startup requires valid node configuration and a writable, independent
+SQLite database path. Do not launch multiple processes against one database.
+Missing configuration or invalid durable state fails startup rather than
+silently resetting state. Stop local nodes before using overlapping Docker ports.
 
 Expected health response:
 
@@ -70,10 +85,14 @@ python -m pytest -v
 
 The same Python 3.12 image runs one Uvicorn worker per node. Each node has its
 own process, configuration and named storage volume. This is a deployment
-foundation: `GET /health` proves **process liveness only**. Live Raft startup,
-incoming internal RPC handlers, SQLite initialization/replay and booking
-endpoints are not wired into this application yet. Container liveness does not
-demonstrate leader election, quorum, failover or booking consistency.
+foundation with live Raft startup: configured nodes initialize or restore
+their own SQLite database, replay committed entries, and participate in
+elections, heartbeats and replication using the existing controllers.
+`GET /health` proves **process liveness only**; `GET /cluster/status` reports
+local protocol state (503 if unavailable), not quorum or authoritative
+booking results. The internal vote/append RPCs use typed JSON envelopes.
+Public booking and replicated-read submission are not enabled yet. These
+peer routes are intended for the trusted local demo cluster, not public access.
 
 ### Docker prerequisites
 
@@ -110,9 +129,10 @@ five-node project (`ftb-five`) has configured quorum 3. Internal peer URLs use
 service DNS, not host-published ports, and all services listen on port 8000.
 Host ports bind to `127.0.0.1`. All nodes in a given cluster use the same fixed
 membership and their own volume mounted at `/data`, with
-`DB_PATH=/data/node.sqlite3`. The actual database file is not created by the
-current liveness-only app. The entire directory is persistent so future SQLite
-database, WAL and SHM files can remain together.
+`DB_PATH=/data/node.sqlite3`. Runtime startup creates the file on a new
+volume or restores the existing database; it never intentionally reseeds an
+existing damaged database. The entire directory is persistent so SQLite
+database, WAL and SHM files remain together.
 
 The projects use distinct project-scoped networks and named volumes but
 intentionally overlap host ports. Run **only one full cluster at a time** on
@@ -337,3 +357,68 @@ Python regression:
 python -m pytest -q
 python -m pip check
 ```
+
+### 6. Verify live Raft election, replicated NOOP and recovery
+
+Use fresh, dedicated Compose project names (for example `ftb-live3` and
+`ftb-live5`) rather than reusing an unknown database. Run only one cluster
+at a time. The following commands are for a disposable three-node run:
+
+```powershell
+$project = 'ftb-live3'
+$composeFile = 'docker-compose.yml'
+$size = 3
+docker compose -p $project -f $composeFile up --build -d
+docker compose -p $project -f $composeFile ps
+1..$size | ForEach-Object {
+    Invoke-RestMethod "http://127.0.0.1:$(8000 + $_)/cluster/status" -TimeoutSec 3
+}
+```
+
+Poll with a bounded deadline (e.g. 30 seconds), then observe stability across
+multiple heartbeat/election windows: exactly one observed leader, matching
+term and leader hint, and equal committed/applied/log indices greater than zero.
+Lamport clocks must be positive and may differ between nodes. Record the
+actual elected leader and indices; do not assume node1 or term 1.
+
+Read the durable committed log and business digest without changing the DB
+(repeat for each running service):
+
+```powershell
+$probe = "import sqlite3,os; from src.replication.storage import SQLiteStore; from src.replication.recovery import state_digest; db=sqlite3.connect('file:'+os.environ['DB_PATH']+'?mode=ro',uri=True); db.execute('BEGIN'); s=SQLiteStore(db).load(); print(s); print(db.execute('SELECT log_index,term,command_json FROM raft_log WHERE log_index <= ? ORDER BY log_index',(s.commit_index,)).fetchall()); print('digest',state_digest(db)); db.rollback(); db.close()"
+1..$size | ForEach-Object {
+    docker compose -p $project -f $composeFile exec -T "node$_" python -c $probe
+    if ($LASTEXITCODE -ne 0) { throw "Durable inspection failed" }
+}
+```
+
+Compare the actual committed prefixes, verify a current-term NOOP and matching
+applied indices/digests. Stop only the observed leader in this dedicated
+cluster, record elapsed time until the surviving majority converges in a
+higher term with another committed NOOP, then start the same service on its
+existing volume. Poll again and compare prefixes against the original.
+For example, if the observed leader is node2:
+
+```powershell
+docker compose -p $project -f $composeFile stop node2
+docker compose -p $project -f $composeFile ps -a
+# Record replacement status and durable log proof before restarting.
+docker compose -p $project -f $composeFile start node2
+# Record all-node status, durable prefix and same-index digest again.
+docker compose -p $project -f $composeFile logs --tail 50
+docker compose -p $project -f $composeFile down
+```
+
+Repeat stable election and durable NOOP convergence for a fresh five-node
+project with `docker-compose.five.yml`, quorum 3, and all five independent
+volumes. Stop it normally; never delete volumes to make a test pass.
+The automated real TCP tests can also run without Docker:
+
+```powershell
+python -m pytest tests/integration/test_live_node.py -v -s
+```
+
+These tests and deployment checks demonstrate the live control plane,
+NOOP replication and durable catch-up. They do not establish concurrent
+booking correctness, partition safety under client writes or workload
+performance. Those require the later client submission and fault tests.
