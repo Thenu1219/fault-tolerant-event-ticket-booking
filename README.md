@@ -726,3 +726,146 @@ service. Separate clusters with identical logical IDs, same-ID clones and
 concurrent same-ID processes cannot be distinguished by this binding.
 SQLite may perform incidental WAL/SHM housekeeping on open/close; rejection
 guarantees no intentional logical mutation, not byte-for-byte file equality.
+
+## Fault-tolerant command-line client (FTB-025)
+
+The external Python client uses the existing public API and needs no server
+configuration or local database. Run it from the repository root in the
+existing Python 3.12 virtual environment. Start a fresh three-node Docker
+Compose project using the deployment instructions above (or an existing
+compatible cluster with unused IDs and seats).
+
+```powershell
+$env:FTB_CLIENT_NODES = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003"}'
+python -m client --help
+python -m client events
+python -m client seats --event-id event-1
+python -m client --start-node node2 book --client-id client-a --event-id event-1 --seat-id A01 --request-id demo-ftb025-1
+python -m client book --client-id client-a --event-id event-1 --seat-id A01 --request-id demo-ftb025-1
+python -m client lookup --request-id demo-ftb025-1
+python -m client seats --event-id event-1
+```
+
+For the five-node deployment use the complete five-node external map:
+
+```powershell
+$env:FTB_CLIENT_NODES = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003","node4":"http://127.0.0.1:8004","node5":"http://127.0.0.1:8005"}'
+```
+
+The map must contain exactly three or five distinct IDs and root HTTP(S)
+origins, with no credentials, query, fragment or additional path. Default
+ports, hostname case, IPv6 spelling and trailing root slash are normalized.
+Different DNS aliases are not resolved during validation. The CLI does not
+use Docker-internal service names, server NODE_ID, DB_PATH or CLUSTER_MEMBERS.
+
+### Discovery, deadlines and results
+
+Each logical operation starts at the optional configured start node, otherwise
+the first map entry. A validated NOT_LEADER hint to an untried configured ID
+takes priority; otherwise rotate cyclically over untried nodes. After a round,
+rotate again. There is no shared leader cache, redirect following, proxy
+environment use, implicit transport retry, or quorum inference from /health.
+Each attempt has an outer timeout of at most three seconds and the remaining
+budget. The default and maximum total budget is ten seconds; specify a shorter
+positive budget before the subcommand (e.g. `--budget 5`). A positive
+exponential backoff of 100, 200, 400 and then 500 ms is clipped to the
+remaining budget. These are monotonic deadlines, not a hard real-time SLA.
+
+Only validated wire responses can be definitive. Transport failures, malformed
+or mismatched responses, 503/504 and 500 can trigger retries. BOOK exhaustion
+is OUTCOME_UNKNOWN; reads/catalog exhaustion is UNAVAILABLE, with no stale
+data. A valid 422 is terminal, but cannot erase prior uncertain BOOK attempts.
+The underlying server may still commit a BOOK after a client's timeout or
+interrupt. No local response or leader hint establishes commitment.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Confirmed BOOK, successful catalog/seat read, or existing lookup (including stored negative BOOK outcome) |
+| 1 | Definitive business non-success, e.g. conflict, ID reuse, missing event/seat or absent lookup |
+| 2 | Invalid arguments, configuration or explicit validated input rejection |
+| 3 | BOOK outcome unknown, or read/catalog unavailable |
+| 4 | Unexpected local client/logging failure |
+| 130 | Interrupted; no further retry in that invocation |
+
+With a fresh seat and ID the first confirmation is HTTP 201. The same four
+strings (request_id, client_id, event_id, seat_id) can be explicitly repeated
+and return HTTP 200 for a confirmed replay. A negative BOOK result can also
+be replayed. Never replace the ID or alter any payload field to retry an
+uncertain booking. ID_REUSE means the existing ID belongs to a different
+payload; it is not proof that no booking exists. A lookup returning
+REQUEST_NOT_FOUND shows absence at one committed read index, not proof a
+pending BOOK cannot later commit. Immutable catalog reads are not quorum
+evidence. The client does not guarantee one log entry per request: server
+deduplication guarantees one business effect for the same request identity.
+
+### Concurrent clients and observations
+
+Use fresh IDs and an unused seat A02. Run these in two independent terminals
+at the same time with the same external map:
+
+```powershell
+# Terminal 1
+python -u -m client book --client-id contender-a --event-id event-1 --seat-id A02 --request-id race-a-unique | Tee-Object -FilePath "$env:TEMP/ftb025-a.jsonl"
+$LASTEXITCODE
+# Terminal 2
+python -u -m client book --client-id contender-b --event-id event-1 --seat-id A02 --request-id race-b-unique | Tee-Object -FilePath "$env:TEMP/ftb025-b.jsonl"
+$LASTEXITCODE
+```
+
+Under stable majority, one distinct contender confirms and the other gets a
+committed SEAT_ALREADY_BOOKED. If uncertain, keep the original ID and exact
+payload and repeat after quorum recovers. With no `--request-id`, the CLI
+generates one UUID4 before sending. Preserve the flushed operation_start line
+to recover all four fields for an explicit replay after a timeout or Ctrl-C.
+Keep logs in separate files outside Git.
+
+JSONL stdout contains operation_start, numbered attempt and operation_result
+records, correlated by operation_id. It records actual contacted IDs, HTTP
+status, validated outcomes/metadata, ignored or accepted hints, UTC timestamps
+and monotonic elapsed milliseconds, plus the final validated response and exact
+BOOK payload. Error categories are not manufactured server responses. A
+cancelled operation produces a cancellation observation when possible.
+UTC is for display/correlation; compare monotonic elapsed time for latency.
+Server-assigned Lamport timestamps and log terms are not fabricated by clients.
+
+The reusable async library can run independent operations concurrently in
+one owned HTTP context:
+
+```python
+import asyncio
+import os
+from client import BookingClient, parse_nodes
+
+async def main():
+    async with BookingClient(parse_nodes(os.environ["FTB_CLIENT_NODES"])) as client:
+        catalog, seats = await asyncio.gather(client.events(), client.seats("event-1"))
+        print(catalog.category, seats.category)
+
+asyncio.run(main())
+```
+
+Use a fast synchronous observer callback if needed. Callback data is a
+detached snapshot; logging failure propagates instead of starting another
+operation. Importing the package has no network effect. The library is
+independent of server storage, timing, consensus and ordering mechanisms.
+
+### Verification and boundaries
+
+```powershell
+python -m compileall -q src client tests
+python -m pytest tests/unit/test_client_retry.py tests/unit/test_client_cli.py -q
+python -m pytest tests/integration/test_live_client.py -v -s
+python -m pytest -q
+python -m pip check
+```
+
+Live TCP tests use separate real server processes and files, including actual
+CLI subprocesses, fault-controlled leader stop/restart, an obscured real
+committed reply, majority/minority behavior and same-index durable evidence.
+The test transport seam simulates loss of a real response, not a fault-control
+API. Run separate three- and five-node Docker verification with the actual CLI
+and isolated volumes; retain the output, elapsed observer measurements and
+named volumes, and stop only the verification projects with compose down
+(without -v). Process stops simulate crash/unavailability, not network
+partition controls. Fault-injection controls, workload benchmarking and
+final evaluation remain separate tasks.
