@@ -24,7 +24,7 @@ from src.fault_tolerance.transport import (
     TransportError,
 )
 from src.replication.commands import validate_command
-from src.replication.state_machine import BookingStateMachine
+from src.replication.state_machine import AppliedResult, BookingStateMachine
 from src.replication.storage import SQLiteStore, StorageError
 
 
@@ -162,6 +162,7 @@ class AppendController:
         state_machine: BookingStateMachine,
         *,
         protocol_lock: asyncio.Lock,
+        on_applied_locked: Callable[[list[AppliedResult]], None] | None = None,
     ) -> None:
         if (
             protocol_lock is not election._lock
@@ -183,6 +184,7 @@ class AppendController:
         self._transport = transport
         self._election = election
         self._machine = state_machine
+        self._on_applied_locked = on_applied_locked
         self._lock = protocol_lock
         self._peers = frozenset(config.peers)
         self._leader_generation: tuple[int, int] | None = None
@@ -369,8 +371,10 @@ class AppendController:
 
             state.commit_index = new_commit
 
-        if state.last_applied < new_commit:
-            self._machine.apply_through(new_commit)
+        advanced = state.last_applied < new_commit
+        results = []
+        if advanced:
+            results = self._machine.apply_through(new_commit)
 
         after = store.load()
 
@@ -393,6 +397,10 @@ class AppendController:
 
         state.commit_index = after.commit_index
         state.last_applied = after.last_applied
+        if advanced and self._on_applied_locked is not None:
+            if store._db.in_transaction:
+                raise StorageError("Applied notification requires an idle connection")
+            self._on_applied_locked(results)
 
     def _advance_follower_commit_locked(
         self,
