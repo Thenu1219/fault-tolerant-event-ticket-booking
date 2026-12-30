@@ -63,7 +63,9 @@ python -m uvicorn src.main:app --host 127.0.0.1 --port (8000 + $nodeNumber) --wo
 Live startup requires valid node configuration and a writable, independent
 SQLite database path. Do not launch multiple processes against one database.
 Missing configuration or invalid durable state fails startup rather than
-silently resetting state. Stop local nodes before using overlapping Docker ports.
+silently resetting state. An existing legacy v1 database requires the explicit
+offline upgrade described in FTB-024 below. Stop local nodes before using
+overlapping Docker ports.
 
 Expected health response:
 
@@ -91,7 +93,7 @@ elections, heartbeats and replication using the existing controllers.
 `GET /health` proves **process liveness only**; `GET /cluster/status` reports
 local protocol state (503 if unavailable), not quorum or authoritative
 booking results. The internal vote/append RPCs use typed JSON envelopes.
-Public booking and replicated-read submission are not enabled yet. These
+Public booking and replicated-read submission are described below. The internal
 peer routes are intended for the trusted local demo cluster, not public access.
 
 ### Docker prerequisites
@@ -130,8 +132,9 @@ service DNS, not host-published ports, and all services listen on port 8000.
 Host ports bind to `127.0.0.1`. All nodes in a given cluster use the same fixed
 membership and their own volume mounted at `/data`, with
 `DB_PATH=/data/node.sqlite3`. Runtime startup creates the file on a new
-volume or restores the existing database; it never intentionally reseeds an
-existing damaged database. The entire directory is persistent so SQLite
+volume or restores its correctly bound v2 database; it never intentionally
+reseeds an existing damaged database. For retained v1 volumes, follow the
+offline adoption procedure below before starting the new image. The entire directory is persistent so SQLite
 database, WAL and SHM files remain together.
 
 The projects use distinct project-scoped networks and named volumes but
@@ -562,3 +565,164 @@ Run actual three- and five-node Docker business checks separately before and
 after merge; the previous control-plane smoke alone is not sufficient.
 Keep volumes, use distinct project names, and shut down via Compose down
 without -v. These are correctness checks, not the final workload evaluation.
+
+
+## Durable node identity and exact SQLite schema (FTB-024)
+
+New runtime databases are schema version 2. Each has a single local
+`node_identity` row containing the configured node ID and the exact logical
+member set (three or five IDs, sorted and stored as compact canonical JSON).
+Each member must have its own database. Neither peer URLs nor the persisted
+Raft vote establish ownership: a vote for another member is normal. Changing
+valid endpoint addresses without changing IDs does not change the binding.
+
+Startup rejects wrong-node, wrong-membership, unknown-version, malformed and
+structurally incompatible databases before replay, election or RPC work. It
+checks the exact canonical table inventory and DDL, column metadata, foreign
+keys and index signatures, as well as integrity and existing recovery
+invariants. Equivalent hand-written schema definitions can be rejected;
+extra tables, explicit indexes, views and triggers are not supported. Do not
+manually modify the schema or identity. A valid identity alone does not
+guarantee valid history. The shared recovery audit also validates the seed,
+metadata, clock, committed history and business state before replay.
+
+Identity is **local metadata**, not a replicated log entry, and is excluded
+from the business digest. Existing booking outcomes, log ordering, quorum,
+clock rules and HTTP contracts remain unchanged. The unbound low-level
+`initialize(db)` adapter remains available for canonical v1 fixtures/offline
+inspection; it is not a production node startup path.
+
+### Explicit offline adoption of retained v1 databases
+
+Fresh volumes need no upgrade. The runtime intentionally refuses even an
+apparently empty legacy database. There is no automatic adoption, reassignment
+or force flag. An operator must establish original node and membership from
+trusted deployment records, not from a filename, term or vote. If provenance
+cannot be established, quarantine the database and escalate rather than adopt.
+
+Before building or starting the new version on retained data:
+
+1. Quiesce the **entire affected cluster**; stop all processes, including
+   local Uvicorn processes and any maintenance tasks using these files.
+   Record the original project, compose file, node-to-volume mapping,
+   logical membership, and last verified durable state. Keep the same IDs.
+2. With exclusive offline ownership, take a verified backup of each database.
+   The SQLite backup API captures a consistent snapshot, including committed
+   data in the WAL. Alternatively retain a complete consistent stopped
+   volume backup including relevant sidecars. Never copy only a live main
+   file. Keep untouched backups separately; verify integrity and original
+   table rows.
+3. For each known v1 database use the explicit adoption command. It validates
+   the old schema and full recovery state, checks the vote and operational
+   clock, and atomically creates the identity and updates the version.
+   It does not replay or mutate log, vote, clock, bookings, results or
+   application watermarks. Matching v2 invocation is a validated no-op.
+   An error or SQLite lock conflict fails without partial migration.
+4. Compare all eight original table contents before and after: the only
+   allowed change is schema_version 1 to 2. Verify the new identity of every
+   member. Start all members on the new version only after every adoption
+   has succeeded. Check stable leadership, replicated committed prefix,
+   applied indices, same-index business digest and an existing booking
+   replay. Normal startup replays any committed unapplied tail.
+
+For local Windows deployment, with the entire cluster stopped and the
+original mapping verified, use the same environment variables as the local
+startup section. Example for the original node1 of a three-member cluster:
+
+```powershell
+$env:NODE_ID = 'node1'
+$env:CLUSTER_MEMBERS = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003"}'
+$env:DB_PATH = Join-Path $env:LOCALAPPDATA 'FTB/local/node1.sqlite3'
+$backup = @'
+import os, sqlite3
+from pathlib import Path
+from contextlib import closing
+p = Path(os.environ['DB_PATH']).resolve()
+b = p.with_name(p.name + '.pre-v2-backup')
+if b.exists():
+    raise RuntimeError('Backup already exists; preserve it')
+with closing(sqlite3.connect(p.as_uri() + '?mode=ro', uri=True)) as src:
+    with closing(sqlite3.connect(b)) as dst:
+        src.backup(dst)
+        assert dst.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        print('Verified backup:', b)
+'@
+python -c $backup
+if ($LASTEXITCODE -ne 0) { throw 'Backup failed; stop upgrade' }
+python -m src.replication.migrate_identity --confirm-node node1 --acknowledge-legacy-ownership
+if ($LASTEXITCODE -ne 0) { throw 'Adoption failed; stop upgrade' }
+```
+
+Repeat with each member's actual original environment. The acknowledgement
+is the operator's assertion of verified provenance, not an automated proof.
+Preserve the backup files separately before starting the new cluster.
+
+For Compose, choose the actual existing project and matching file (not a
+fresh or unrelated test project). Example for a three-node deployment:
+
+```powershell
+$project = 'ftb-dev'
+$composeFile = 'docker-compose.yml'
+docker compose -p $project -f $composeFile stop
+if ($LASTEXITCODE -ne 0) { throw 'Stop failed' }
+docker compose -p $project -f $composeFile ps -a
+# Verify all services stopped and correct named volumes/membership.
+docker compose -p $project -f $composeFile build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+# Reuse the backup Python code from above; DB_PATH is supplied by Compose.
+# These backups are in the stopped volumes. Preserve independent copies securely.
+foreach ($node in @('node1','node2','node3')) {
+    docker compose -p $project -f $composeFile run --rm --no-deps -T $node python -c $backup
+    if ($LASTEXITCODE -ne 0) { throw "Backup failed for $node" }
+}
+# Verify and retain separate backup copies and confirm original ownership.
+foreach ($node in @('node1','node2','node3')) {
+    docker compose -p $project -f $composeFile run --rm --no-deps -T $node python -m src.replication.migrate_identity --confirm-node $node --acknowledge-legacy-ownership
+    if ($LASTEXITCODE -ne 0) { throw "Adoption failed for $node" }
+}
+# Only after verifying every member's original rows and binding:
+docker compose -p $project -f $composeFile up -d --no-build
+```
+
+For five nodes use the original five-node project, five-node file and all
+five original members. Do not switch an existing three-member volume to a
+five-member configuration. If any check fails, keep the cluster stopped,
+preserve evidence and coordinate the recovery decision with the team.
+Rollback of a version upgrade requires a coordinated stopped-cluster
+procedure from verified backups before accepting new writes. Never restore
+one stale backup into a running cluster as a repair or replace a failed
+member's database with another member's file. Do not use `down -v`, delete
+databases, prune volumes or mix v1 and v2 runtime versions during upgrade.
+
+### Verification and limits
+
+```powershell
+python -m pytest tests/unit/test_identity_schema.py -q
+python -m pytest tests/integration/test_live_identity.py -v -s
+python -m pytest -q
+python -m pip check
+```
+
+The real TCP tests exercise identity admission failure, stopped-volume
+continuity, explicit legacy adoption, replay and catch-up. On Docker,
+separately check fresh three- and five-node projects, distinct named volumes,
+canonical identities, same-index durable evidence, business requests,
+leader replacement, minority safety and correct-owner restarts. Use an
+isolated one-shot process (no listener, no published ports) on a stopped
+disposable volume for wrong-owner and wrong-membership probes. Compare
+logical snapshots, including journal mode, before/after rejection. Verify
+legacy adoption and retained backups on a dedicated synthetic legacy project.
+The external FTB-024 runtime verifier automates these checks if available.
+Retain logs, elapsed observer times and named volumes for review. Startup
+now performs a full read-only preflight before configuring journal mode and
+recovery revalidates before replay; this adds validation work proportional
+to retained history. Measure observed startup/convergence; no fixed
+performance claim is made.
+
+This trusted teaching cluster assumes exclusive database ownership and
+crash-recovery faults, not Byzantine behavior. The binding is not
+cryptographic authentication, dynamic membership, or a backup/restore
+service. Separate clusters with identical logical IDs, same-ID clones and
+concurrent same-ID processes cannot be distinguished by this binding.
+SQLite may perform incidental WAL/SHM housekeeping on open/close; rejection
+guarantees no intentional logical mutation, not byte-for-byte file equality.

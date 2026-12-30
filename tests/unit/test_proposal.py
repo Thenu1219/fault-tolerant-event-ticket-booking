@@ -23,7 +23,7 @@ from src.main import create_app
 from src.node import NodeRuntime, NodeUnavailable
 from src.ordering.hooks import RpcOrderingHooks
 from src.ordering.queue import QueueFullError
-from src.replication.schema import initialize
+from src.replication.schema import DatabaseIdentity, initialize
 from src.replication.storage import SQLiteStore, StorageError
 
 
@@ -111,7 +111,7 @@ async def running(tmp_path, *, size=3, leader=True, clock=None, seed=None):
     path = tmp_path / "node.sqlite3"
     if clock is not None or seed is not None:
         with closing(sqlite3.connect(path)) as db:
-            initialize(db)
+            initialize(db, identity=DatabaseIdentity.from_members("node1", config_at(path, size).cluster_members))
             store = SQLiteStore(db)
             if clock is not None:
                 store.persist_clock(clock)
@@ -426,7 +426,7 @@ async def test_ps20_exhausted_admission_and_startup(tmp_path, delta):
     if delta <= 0:
         path = tmp_path / "node.sqlite3"
         with closing(sqlite3.connect(path)) as db:
-            initialize(db)
+            initialize(db, identity=DatabaseIdentity.from_members("node1", config_at(path).cluster_members))
             SQLiteStore(db).persist_clock(cap - delta)
         node = NodeRuntime(config_at(path))
         with pytest.raises(OverflowError):

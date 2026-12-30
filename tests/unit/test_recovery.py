@@ -696,35 +696,18 @@ def test_sr19_booking_idempotency_after_restart(
 
 # Recovery transaction failure
 @pytest.mark.parametrize(
-    "trigger_statement",
+    "failure",
     [
-        pytest.param(
-            """
-            CREATE TRIGGER fail_recovery
-            BEFORE INSERT ON request_results
-            WHEN NEW.request_id = 'req-002'
-            BEGIN
-                SELECT RAISE(ABORT, 'Injected result failure');
-            END
-            """,
-            id="result-insert-failure",
-        ),
-        pytest.param(
-            """
-            CREATE TRIGGER fail_recovery
-            BEFORE UPDATE OF last_applied ON state_metadata
-            WHEN NEW.last_applied = 2
-            BEGIN
-                SELECT RAISE(ABORT, 'Injected watermark failure');
-            END
-            """,
-            id="applied-index-failure",
-        ),
+        pytest.param((sqlite3.SQLITE_INSERT, "request_results", None),
+                     id="result-insert-failure"),
+        pytest.param((sqlite3.SQLITE_UPDATE, "state_metadata", "last_applied"),
+                     id="applied-index-failure"),
     ],
 )
 def test_sr20_recovery_failure_rolls_back_only_failing_entry(
     tmp_path,
-    trigger_statement,
+    failure,
+    monkeypatch,
 ):
     path = tmp_path / "recovery-failure.db"
 
@@ -756,16 +739,34 @@ def test_sr20_recovery_failure_rolls_back_only_failing_entry(
 
         store.persist_commit(3)
 
-        with connection:
-            connection.execute(trigger_statement)
-
     with closing(sqlite3.connect(path)) as connection:
         initialize(connection)
 
         store = SQLiteStore(connection)
+        read_entry = BookingStateMachine._read_entry
+        denied = []
 
-        with pytest.raises(StorageError):
-            restore_and_replay(connection)
+        def authorizer(action, table, column, database, source):
+            if (action, table, column) == failure:
+                denied.append(failure)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def arm_second_entry(machine, index):
+            # Keep the schema canonical. Inject a real SQLite failure only
+            # during the second committed entry, after the read-only audit.
+            if index == 2:
+                connection.set_authorizer(authorizer)
+            return read_entry(machine, index)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(BookingStateMachine, "_read_entry", arm_second_entry)
+            try:
+                with pytest.raises(StorageError):
+                    restore_and_replay(connection)
+            finally:
+                connection.set_authorizer(None)
+        assert denied == [failure]
 
         snapshot = store.load()
 
@@ -786,12 +787,6 @@ def test_sr20_recovery_failure_rolls_back_only_failing_entry(
         assert results[0][4] == 1
 
         assert not connection.in_transaction
-
-        # Remove the injected test failure before retrying recovery.
-        with connection:
-            connection.execute(
-                "DROP TRIGGER fail_recovery"
-            )
 
     with closing(sqlite3.connect(path)) as connection:
         initialize(connection)
