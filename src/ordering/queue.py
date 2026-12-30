@@ -13,9 +13,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.common.schemas import Command, CommandType, OrderingKey
+from src.common.schemas import Command, OrderingKey
 from src.ordering.persistent_clock import PersistentLamportClock
-from src.replication.commands import validate_command
+from src.replication.commands import owned_client_command
 
 
 class QueueFullError(RuntimeError):
@@ -57,35 +57,8 @@ def _validate_term(term: int) -> None:
 
 
 def _owned_client_command(command: Command) -> Command:
-    """Revalidate a defensive snapshot; share business validation rules."""
-
-    if not isinstance(command, Command):
-        raise ValueError("Invalid command")
-
-    # Serialization alone can hide fields injected into mutable models.
-    if vars(command).keys() - Command.model_fields.keys() or command.model_extra:
-        raise ValueError("Unexpected command fields")
-    key = getattr(command, "ordering_key", None)
-    if key is not None and (
-        not isinstance(key, OrderingKey)
-        or vars(key).keys() - OrderingKey.model_fields.keys()
-        or key.model_extra
-    ):
-        raise ValueError("Invalid ordering key")
-
-    try:
-        owned = Command.model_validate(
-            command.model_dump(mode="python", warnings="error"),
-            strict=True,
-            extra="forbid",
-        )
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise ValueError("Invalid command") from exc
-
-    validate_command(owned)
-    if owned.type == CommandType.NOOP:
-        raise ValueError("NOOP is not a client proposal")
-    return owned
+    """Delegate new-client validation to the shared pure helper."""
+    return owned_client_command(command)
 
 
 class PendingQueue:

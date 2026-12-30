@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from src.api.internal import router
+from src.api.public import router as public_router
 from src.config import NodeConfig, load_config
 from src.node import NodeRuntime
 
@@ -28,6 +29,7 @@ def create_app(config: NodeConfig | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.include_router(router)
+    application.include_router(public_router)
 
     @application.get("/health")
     def health_check():
