@@ -23,8 +23,8 @@ from src.fault_tolerance.transport import PeerTransport
 from src.ordering.hooks import InvalidIncomingRpcError, RpcOrderingHooks, RpcPayload
 from src.ordering.persistent_clock import PersistentLamportClock
 from src.ordering.queue import PendingQueue
-from src.replication.recovery import restore_and_replay
-from src.replication.schema import initialize
+from src.replication.recovery import restore_and_replay, validate_recovery_state
+from src.replication.schema import DatabaseIdentity, initialize
 from src.replication.state_machine import AppliedResult, BookingStateMachine
 from src.replication.storage import SQLiteStore, StorageError
 
@@ -107,7 +107,13 @@ class NodeRuntime:
             if existed and not path.is_file():
                 raise ValueError("Database path must be a regular file")
             path.parent.mkdir(parents=True, exist_ok=True)
-            self.db = sqlite3.connect(path)
+            identity = DatabaseIdentity.from_members(
+                self.config.node_id, self.config.cluster_members.keys(),
+            )
+            self.db = (
+                sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
+                if existed else sqlite3.connect(path)
+            )
             # initialize() creates and seeds a DB with no user tables. An
             # existing empty file may be a truncated DB; never reseed it.
             if existed and self.db.execute(
@@ -115,12 +121,22 @@ class NodeRuntime:
                 "AND name NOT LIKE 'sqlite_%' LIMIT 1"
             ).fetchone() is None:
                 raise StorageError("Existing database has no initialized tables")
-            initialize(self.db)
+            # Existing files must pass the read-only audit before even a
+            # persistent journal-mode change. Revalidation at replay is
+            # intentional; no other process may own this node's volume.
+            if existed:
+                self.db.execute("PRAGMA foreign_keys = ON")
+                preflight = validate_recovery_state(self.db, identity=identity)
+                if preflight.voted_for is not None and preflight.voted_for not in identity.member_ids:
+                    raise StorageError("Persisted vote is not a configured member")
+                if SQLiteStore(self.db).load_clock() >= RpcOrderingHooks.MAX_RPC_TIMESTAMP:
+                    raise OverflowError("Persisted RPC clock is exhausted")
+            initialize(self.db, identity=identity)
             self.store = SQLiteStore(self.db)
             vote = self.store.load().voted_for
             if vote is not None and vote not in self.config.cluster_members:
                 raise StorageError("Persisted vote is not a configured member")
-            snapshot = restore_and_replay(self.db)
+            snapshot = restore_and_replay(self.db, identity=identity)
             self.state = RaftState(self.config.node_id, self.store)
             self.state.restore(snapshot)
             self.machine = BookingStateMachine(self.db)

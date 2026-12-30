@@ -14,7 +14,7 @@ from src.consensus.election import ElectionController
 from src.main import create_app
 from src.node import NodeRuntime, NodeUnavailable
 from src.ordering.hooks import RpcOrderingHooks
-from src.replication.schema import initialize
+from src.replication.schema import DatabaseIdentity, initialize
 from src.replication.storage import SQLiteStore, StorageError
 
 
@@ -133,7 +133,7 @@ def test_ln02_fresh_assembly_and_arm_once(config, monkeypatch):
 def test_ln03_replay_before_arm_preserves_suffix(config, monkeypatch):
     config.db_path.parent.mkdir()
     with closing(sqlite3.connect(config.db_path)) as db:
-        initialize(db)
+        initialize(db, identity=DatabaseIdentity.from_members(config.node_id, config.cluster_members))
         store = SQLiteStore(db)
         store.persist_term_vote(3, "node2")
         assert store.append_or_replace(0, 0, [book(1, 2, "A01"), noop(2, 3), book(3, 3, "A02")])
@@ -186,7 +186,7 @@ def test_ln04_invalid_startup_fails_without_election(config, problem, monkeypatc
         path.touch()
     else:
         with closing(sqlite3.connect(path)) as db:
-            initialize(db)
+            initialize(db, identity=DatabaseIdentity.from_members(config.node_id, config.cluster_members))
             store = SQLiteStore(db)
             if problem == "seed":
                 with db:
@@ -489,7 +489,7 @@ def test_ln11_outbound_stamp_failure_latches_gate(config, monkeypatch):
 def test_ln11_observe_exhausts_clock_before_dispatch(config):
     config.db_path.parent.mkdir()
     with closing(sqlite3.connect(config.db_path)) as db:
-        initialize(db)
+        initialize(db, identity=DatabaseIdentity.from_members(config.node_id, config.cluster_members))
         SQLiteStore(db).persist_clock(RpcOrderingHooks.MAX_RPC_TIMESTAMP - 1)
 
     async def run():

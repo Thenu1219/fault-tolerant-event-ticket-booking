@@ -15,8 +15,8 @@ from src.replication.commands import (
 )
 from src.replication.reads import load_request_result
 from src.replication.schema import (
-    REQUIRED_TABLES,
-    SCHEMA_VERSION,
+    DatabaseIdentity,
+    validate_schema,
     SEED_EVENT_ID,
     SEED_EVENT_NAME,
     SEED_SEAT_COUNT,
@@ -29,48 +29,14 @@ from src.replication.storage import (
 )
 
 
-def _validate_database(db: sqlite3.Connection) -> None:
-    """Check required schema, metadata and SQLite integrity."""
-
-    tables = {
-        row[0]
-        for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'"
-        )
-    }
-
-    if not REQUIRED_TABLES.issubset(tables):
-        raise StorageError(
-            "Recovery requires an initialized database"
-        )
-
-    for table in (
-        "raft_metadata",
-        "state_metadata",
-        "clock_metadata",
-    ):
-        rows = [
-            tuple(row)
-            for row in db.execute(
-                f"SELECT singleton FROM {table}"
-            )
-        ]
-
-        if rows != [(1,)]:
-            raise StorageError(
-                f"Invalid singleton metadata in {table}"
-            )
-
-    version = db.execute(
-        """
-        SELECT schema_version
-        FROM state_metadata
-        WHERE singleton = 1
-        """
-    ).fetchone()
-
-    if version is None or version[0] != SCHEMA_VERSION:
-        raise StorageError("Unsupported database schema version")
+def _validate_database(
+    db: sqlite3.Connection, *, identity: DatabaseIdentity | None = None
+) -> None:
+    """Check schema/ownership before reading durable history."""
+    try:
+        validate_schema(db, identity=identity)
+    except RuntimeError as exc:
+        raise StorageError(f"Recovery requires an initialized database with a valid schema: {exc}") from exc
 
     integrity = [
         row[0]
@@ -273,29 +239,32 @@ def _validate_business_state(
         )
 
 
-def restore_and_replay(db: sqlite3.Connection) -> StorageSnapshot:
-    """Validate local durable state and replay only committed entries."""
-
+def validate_recovery_state(
+    db: sqlite3.Connection, *, identity: DatabaseIdentity | None = None
+) -> StorageSnapshot:
+    """Read-only full audit, including under a caller-owned transaction."""
     try:
-        if db.in_transaction:
-            raise StorageError(
-                "Recovery requires an idle connection"
-            )
-
-        _validate_database(db)
+        _validate_database(db, identity=identity)
         _validate_seed(db)
-
         store = SQLiteStore(db)
         snapshot = store.load()
         store.load_clock()
-
         entries = _validate_log(store, snapshot)
+        _validate_business_state(db, entries, snapshot.last_applied)
+        return snapshot
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        raise StorageError("Failed to validate durable state") from exc
 
-        _validate_business_state(
-            db,
-            entries,
-            snapshot.last_applied,
-        )
+
+def restore_and_replay(
+    db: sqlite3.Connection, *, identity: DatabaseIdentity | None = None
+) -> StorageSnapshot:
+    """Validate local durable state and replay only committed entries."""
+    try:
+        if db.in_transaction:
+            raise StorageError("Recovery requires an idle connection")
+        snapshot = validate_recovery_state(db, identity=identity)
+        store = SQLiteStore(db)
 
         BookingStateMachine(db).apply_through(
             snapshot.commit_index
