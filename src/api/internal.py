@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from src.common.schemas import (
     AppendEntries, AppendResponse, NodeStatus, RequestVote, RpcEnvelope, VoteResponse,
 )
+from src.fault_tolerance.faults import PeerFaultRejected
 from src.node import InvalidPeerRequest, NodeRuntime, NodeUnavailable
 
 
@@ -48,6 +49,8 @@ async def vote(request: Request) -> RpcEnvelope[VoteResponse]:
     envelope = await _parse(request, RpcEnvelope[RequestVote])
     try:
         return await runtime.receive_vote(envelope)
+    except PeerFaultRejected as exc:
+        raise HTTPException(status_code=503, detail="Peer communication fault") from exc
     except InvalidPeerRequest as exc:
         raise HTTPException(status_code=422, detail="Invalid peer request") from exc
     except NodeUnavailable as exc:
@@ -60,6 +63,8 @@ async def append(request: Request) -> RpcEnvelope[AppendResponse]:
     envelope = await _parse(request, RpcEnvelope[AppendEntries])
     try:
         return await runtime.receive_append(envelope)
+    except PeerFaultRejected as exc:
+        raise HTTPException(status_code=503, detail="Peer communication fault") from exc
     except InvalidPeerRequest as exc:
         raise HTTPException(status_code=422, detail="Invalid peer request") from exc
     except NodeUnavailable as exc:

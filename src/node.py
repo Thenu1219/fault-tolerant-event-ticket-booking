@@ -18,6 +18,7 @@ from src.consensus.append import AppendController, _validate_append_request
 from src.consensus.election import ElectionController
 from src.consensus.state import RaftState
 from src.consensus.proposal import ProposalController
+from src.fault_tolerance.faults import FaultController, PeerFaultRejected
 from src.fault_tolerance.timers import RaftTimers
 from src.fault_tolerance.transport import PeerTransport
 from src.ordering.hooks import InvalidIncomingRpcError, RpcOrderingHooks, RpcPayload
@@ -50,8 +51,12 @@ class NodeRuntime:
     draining are always outside the shared protocol lock.
     """
 
-    def __init__(self, config: NodeConfig) -> None:
+    def __init__(self, config: NodeConfig, *, enable_faults: bool = False) -> None:
+        if type(enable_faults) is not bool:
+            raise ValueError("Invalid fault enablement")
         self.config = config
+        self._enable_faults = enable_faults
+        self.faults: FaultController | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._phase = "new"
         self.failure: Exception | None = None
@@ -99,6 +104,8 @@ class NodeRuntime:
                 self.config.model_dump(mode="python", warnings="error"),
                 strict=True, extra="forbid",
             )
+            if self._enable_faults:
+                self.faults = FaultController(self.config)
             path = self.config.db_path
             if str(path) == ":memory:":
                 raise ValueError("A durable database file is required")
@@ -148,6 +155,7 @@ class NodeRuntime:
             self.client = httpx.AsyncClient(trust_env=False)
             self.transport = PeerTransport(
                 self.config, self.client, self._stamp, self._observe,
+                **({"faults": self.faults} if self.faults is not None else {}),
             )
             self.timers = RaftTimers(
                 self.config, self._on_timeout, self._on_heartbeat,
@@ -390,6 +398,8 @@ class NodeRuntime:
             try:
                 async with self.protocol_lock:
                     self.check_available()
+                    revision = (self.faults.check_inbound(envelope.sender_id)
+                                if self.faults is not None else None)
                     try:
                         self._observe(envelope)
                     except InvalidIncomingRpcError as exc:
@@ -399,8 +409,10 @@ class NodeRuntime:
                 # is held across dispatch or network I/O.
                 response = await dispatch(envelope.payload)
                 async with self.protocol_lock:
+                    if self.faults is not None:
+                        self.faults.check_reply(envelope.sender_id, revision)
                     return self._stamp(response, correlation_id=envelope.message_id)
-            except (InvalidPeerRequest, asyncio.CancelledError):
+            except (InvalidPeerRequest, PeerFaultRejected, asyncio.CancelledError):
                 raise
             except NodeUnavailable:
                 if self.failure is not None:

@@ -869,3 +869,93 @@ named volumes, and stop only the verification projects with compose down
 (without -v). Process stops simulate crash/unavailability, not network
 partition controls. Fault-injection controls, workload benchmarking and
 final evaluation remain separate tasks.
+
+## FTB-026: local lab peer faults and live partition verification
+
+The default app is unchanged: `FTB_ENABLE_FAULTS` unset or `0` means
+the fault admin router is absent. Set it to `1` only on a trusted isolated
+lab network (no authentication is provided by the fault controls). Other
+values fail configuration. The Compose host ports remain loopback only.
+Use separate test project names and named data volumes; never use a real
+or teammate's existing data volume for destructive experiments.
+
+The optional node-local control plane at `/admin/v1/faults` provides
+GET status, PUT full replacement and DELETE clear. GET/PUT/DELETE return
+the node ID, fixed member list, canonical policy, revision and bounded
+per-peer/action counters. Configuration is volatile, not replicated or
+stored in SQLite. Restart clears only that node's fault policy. Clear
+does not reset diagnostic counters. Strict JSON validation rejects
+duplicate keys and invalid rules without mutation.
+
+From the repository root (PowerShell, five-node example):
+
+```powershell
+$env:FTB_ENABLE_FAULTS = "1"
+$env:FTB_CLIENT_NODES = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003","node4":"http://127.0.0.1:8004","node5":"http://127.0.0.1:8005"}'
+docker compose -p ftb026-demo -f docker-compose.five.yml up -d --build
+python -m scripts.faults status
+```
+
+Example directed rule file `request-delay.json` (store outside the repo
+if it is a temporary evidence input):
+
+```json
+{"partition_groups": null, "rules": [{"peer_id":"node2","phase":"request","action":"delay","delay_ms":50}]}
+```
+
+```powershell
+python -m scripts.faults set --node node1 --rule-file request-delay.json
+python -m scripts.faults clear --node node1
+# Example only: choose groups based on actual leader identification so
+# the old leader is in the minority, with every node still running.
+python -m scripts.faults partition --groups node1,node2,node3 node4,node5
+python -m scripts.faults status
+# Observe direct minority requests and majority progress before healing.
+python -m scripts.faults heal
+python -m scripts.faults status
+docker compose -p ftb026-demo -f docker-compose.five.yml down
+Remove-Item Env:FTB_ENABLE_FAULTS
+```
+
+For three nodes use docker-compose.yml and a complete map of node1–3;
+groups must be 2/1 for the majority demonstration. Partition activation
+is sequential; only the complete readback is the experiment barrier.
+The partition command will not silently overwrite unrelated rules.
+If installation or heal is partial, the operator reports failure and
+unverified nodes; manually clear/restart missing nodes and retry heal
+before making cluster-wide claims. Only one operator should change
+policies at a time. Never put credentials into the endpoint map.
+
+Request and response rules affect the caller's vote and append traffic
+(including heartbeat/replication). Delay must be an integer 1–5000 ms;
+drop has no delay. Both injected waits share the existing RPC timeout,
+with no lock held across a delay. A partition blocks both call directions
+and the inbound admission/reply gates. A valid request admitted before
+the barrier can finish durable work; its reply may be lost. Changing
+policy invalidates in-flight attempts, including delayed work that
+resumes after heal. Clearing a cut does not undo committed work or
+fabricate successful acknowledgements. This is an application-level peer
+network partition over actual TCP; physical network interfaces are not
+disconnected. A static event catalogue response in minority is not an
+authoritative read; use direct minority endpoint probes, not full-map
+CLI retry, for CP safety. A minority can report an old leader locally
+without being able to commit new bookings.
+
+Run repeatable verification (from repo root, no other clusters using
+8001–8005):
+
+```powershell
+python -m pytest -q tests/unit/test_faults.py tests/unit/test_fault_transport.py tests/unit/test_fault_api.py tests/unit/test_fault_cli.py
+python -m pytest -q -s tests/integration/test_live_faults.py
+python -u -m scripts.verify_live_faults --mode both
+```
+
+`--mode three`, `five`, or `both` start isolated unique Docker projects
+in sequence, check default-off separately, compare actual durable
+committed prefixes and same-index business state after cut/heal/restart,
+and stop only their owned clusters. Named volumes are retained. Save
+stdout/stderr (outside Git) and inspect the actual failure/exit status;
+do not infer completion from a partial log. Timings are observation
+intervals including HTTP/polling/CLI scheduling, not pure detection times
+or an SLA. The real TCP tests and Docker verifier require actual
+available local ports, and Docker tests require a running Linux engine.

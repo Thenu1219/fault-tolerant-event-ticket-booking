@@ -15,6 +15,7 @@ x-node: &node
 x-node-environment: &node-environment
   CLUSTER_MEMBERS: '{"node1":"http://node1:8000","node2":"http://node2:8000","node3":"http://node3:8000","node4":"http://node4:8000","node5":"http://node5:8000"}'
   DB_PATH: /data/node.sqlite3
+  FTB_ENABLE_FAULTS: "${FTB_ENABLE_FAULTS:-0}"
 
 services:
   node1:
