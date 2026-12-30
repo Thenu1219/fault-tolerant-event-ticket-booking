@@ -10,20 +10,22 @@ from typing import TypeVar
 import httpx
 
 from src.common.schemas import (
-    AppendEntries, AppendResponse, NodeRole, NodeStatus, RequestVote,
+    AppendEntries, AppendResponse, Command, NodeRole, NodeStatus, RequestVote,
     RpcEnvelope, VoteResponse,
 )
 from src.config import NodeConfig
 from src.consensus.append import AppendController, _validate_append_request
 from src.consensus.election import ElectionController
 from src.consensus.state import RaftState
+from src.consensus.proposal import ProposalController
 from src.fault_tolerance.timers import RaftTimers
 from src.fault_tolerance.transport import PeerTransport
 from src.ordering.hooks import InvalidIncomingRpcError, RpcOrderingHooks, RpcPayload
 from src.ordering.persistent_clock import PersistentLamportClock
+from src.ordering.queue import PendingQueue
 from src.replication.recovery import restore_and_replay
 from src.replication.schema import initialize
-from src.replication.state_machine import BookingStateMachine
+from src.replication.state_machine import AppliedResult, BookingStateMachine
 from src.replication.storage import SQLiteStore, StorageError
 
 
@@ -74,6 +76,9 @@ class NodeRuntime:
         self.timers: RaftTimers | None = None
         self.election: ElectionController | None = None
         self.append: AppendController | None = None
+        self.queue: PendingQueue | None = None
+        self.proposal: ProposalController | None = None
+        self._proposal_worker: asyncio.Task[None] | None = None
 
     def _require_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -134,16 +139,25 @@ class NodeRuntime:
             self.election = ElectionController(
                 self.config, self.state, self.store, self.transport, self.timers,
                 protocol_lock=self.protocol_lock,
+                on_leadership_lost_locked=self._retire_proposals_locked,
+            )
+            self.queue = PendingQueue(self.config.node_id, self.clock)
+            self.proposal = ProposalController(
+                self.config, self.state, self.store, self.election, self.queue,
+                protocol_lock=self.protocol_lock, check_available=self.check_available,
+                fail_locked=self._proposal_failure_locked,
             )
             self.append = AppendController(
                 self.config, self.state, self.store, self.transport,
                 self.election, self.machine, protocol_lock=self.protocol_lock,
+                on_applied_locked=self.proposal.on_applied_locked,
             )
             # Fully assembled before the first callback can run. The app does
             # not publish this runtime until start() successfully returns.
             self._phase = "running"
             await self.election.arm_election()
             self.check_available()
+            self._proposal_worker = asyncio.create_task(self._run_proposals())
             self._supervisor = asyncio.create_task(self._supervise())
             logger.info("Raft node %s restored and started", self.config.node_id)
         except BaseException as exc:
@@ -177,6 +191,10 @@ class NodeRuntime:
             return RuntimeError("Node runtime not assembled")
         if self._supervisor is not None and self._supervisor.done():
             return RuntimeError("Failure observer stopped unexpectedly")
+        if self._proposal_worker is not None and (
+            self._proposal_worker.done() or self._proposal_worker.cancelling()
+        ):
+            return RuntimeError("Proposal worker stopped unexpectedly")
         if self.timers.failure is not None:
             return self.timers.failure
         if self.timers.closed or not self.state.available:
@@ -205,6 +223,29 @@ class NodeRuntime:
             self.state.available = False
             self.state.role = NodeRole.FOLLOWER
             self.state.leader_id = None
+
+    def _retire_proposals_locked(self) -> None:
+        if self.proposal is not None:
+            self.proposal.retire_locked()
+
+    def _proposal_failure_locked(self, error: Exception) -> None:
+        self._record_failure(error)
+        self._invalidate_locked(error)
+        self._failure_applied = True
+
+    async def _run_proposals(self) -> None:
+        assert self.proposal is not None
+        try:
+            await self.proposal.run()
+            if self._phase == "running":
+                await self._fail_closed(RuntimeError("Proposal worker exited"))
+        except asyncio.CancelledError:
+            if self._phase == "running":
+                await self._fail_closed(RuntimeError("Proposal worker cancelled"))
+            raise
+        except Exception as exc:
+            if self._phase == "running":
+                await self._fail_closed(exc)
 
     async def _fail_closed(self, error: Exception) -> None:
         self._record_failure(error)
@@ -353,6 +394,14 @@ class NodeRuntime:
                 await self._fail_closed(exc)
                 raise NodeUnavailable("Node runtime unavailable") from exc
 
+    async def submit(self, command: Command, *, timeout: float = 3.0) -> AppliedResult:
+        """Submit a client command; return only its exact durable applied result."""
+        if not self._startup_finished.is_set():
+            raise NodeUnavailable("Node runtime unavailable")
+        async with self._operation():
+            assert self.proposal is not None
+            return await self.proposal.submit(command, timeout=timeout)
+
     async def status(self) -> NodeStatus:
         """Return coherent local diagnostic state, not a quorum proof."""
         async with self._operation():
@@ -380,7 +429,8 @@ class NodeRuntime:
             self._loop = asyncio.get_running_loop()
         self._require_loop()
         current = asyncio.current_task()
-        if current in self._handlers or current in self._callbacks or current is self._supervisor:
+        if (current in self._handlers or current in self._callbacks
+                or current is self._supervisor or current is self._proposal_worker):
             raise RuntimeError("Runtime shutdown requires an external lifecycle task")
         if self._cleanup_task is None:
             # Close admission synchronously, before any cleanup can suspend.
@@ -406,11 +456,17 @@ class NodeRuntime:
             if self.protocol_lock is not None:
                 async with self.protocol_lock:
                     self._invalidate_locked(stopping)
+                    self._retire_proposals_locked()
             else:
                 self._invalidate_locked(stopping)
         except Exception as exc:
             errors.append(exc)
         # No lock while awaiting tasks whose cleanup may acquire it.
+        if self._proposal_worker is not None:
+            self._proposal_worker.cancel()
+            result, = await asyncio.gather(self._proposal_worker, return_exceptions=True)
+            if isinstance(result, Exception):
+                errors.append(result)
         if self._supervisor is not None:
             self._supervisor.cancel()
             result, = await asyncio.gather(self._supervisor, return_exceptions=True)

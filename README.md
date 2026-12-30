@@ -422,3 +422,58 @@ These tests and deployment checks demonstrate the live control plane,
 NOOP replication and durable catch-up. They do not establish concurrent
 booking correctness, partition safety under client writes or workload
 performance. Those require the later client submission and fault tests.
+
+## Internal leader proposal submission (FTB-022)
+
+The live runtime now exposes the **internal** asynchronous boundary
+`await runtime.submit(command, timeout=3.0)`. It accepts validated BOOK,
+READ_SEATS and READ_REQUEST commands only on the active leader. This is not
+a public HTTP API: the production routes and Compose configuration are
+unchanged.
+
+- One existing persistent Lamport clock and PendingQueue admit commands under
+  the shared Raft protocol lock. The existing 5 ms batching window, maximum
+  cohort of 32 and capacity of 256 are retained. Client-supplied ordering
+  keys cannot select the order.
+- The proposal worker appends a contiguous current-term batch at the
+  durable tail, without writing business rows or advancing commitment.
+  The ordinary Raft heartbeat/AppendEntries path remains the only
+  replication and majority-commit mechanism. Only the exact AppliedResult
+  from verified durable state-machine application completes a submission.
+- Pending and appended waiters are bounded; outstanding unapplied log
+  slots (including any inherited suffix and leader NOOP) also consume
+  the admission budget. A timeout/cancel after append never truncates
+  that log. An isolated old leader cannot confirm a new write or an
+  authoritative read without the original fixed majority.
+- NotLeaderError and QueueFullError are pre-admission rejections.
+  ProposalOutcomeUnknown means the result cannot be determined (including
+  timeout, leadership loss or shutdown); it does not mean the operation
+  was aborted. Actual caller cancellation propagates. A BOOK retry must
+  keep its original request ID and payload; READ invocations use fresh IDs.
+  Automatic retry and HTTP result/error mapping belong to later tickets.
+- Results are matched by generation, log index, term and invocation ID.
+  BOOK replay keeps the original applied index; committed reads reflect
+  their own log position. No local/cached-read shortcut exists. The RPC
+  clock exhaustion limit is enforced at admission, append and notification,
+  without resetting the durable clock.
+
+Run the focused and real-process validation from the project environment:
+
+```powershell
+python -m pytest tests/unit/test_proposal.py -v
+python -m pytest tests/integration/test_live_proposals.py -v -s
+python -m pytest tests/integration/test_live_node.py -v -s
+python -m pytest -q
+python -m pip check
+```
+
+The business-command integration test creates a **test-only loopback**
+submission wrapper in child Uvicorn processes with isolated temporary
+databases, actual network RPC and fixed 3/5-member membership. It tests
+concurrent booking/replay, committed reads, leader replacement, restart,
+majority/minority and retry, then compares committed prefixes and state
+digests at matching application boundaries. Do not deploy the test harness.
+Run the existing three- and five-node production Docker smoke separately;
+it verifies startup, election, failover and persistent volumes, not public
+business endpoints (which do not exist yet). These are intermediate backend
+integration checks, not the final fault-injection/performance evaluation.

@@ -1,6 +1,7 @@
 """Raft leader election coordination."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -77,6 +78,7 @@ class ElectionController:
         timers: ElectionTimers,
         *,
         protocol_lock: asyncio.Lock | None = None,
+        on_leadership_lost_locked: Callable[[], None] | None = None,
     ) -> None:
         if config.node_id != state.node_id:
             raise ValueError(
@@ -88,6 +90,7 @@ class ElectionController:
         self._storage = storage
         self._transport = transport
         self._timers = timers
+        self._on_leadership_lost_locked = on_leadership_lost_locked
 
         # Capture the fixed cluster membership.
         self._members = frozenset(config.cluster_members)
@@ -525,7 +528,11 @@ class ElectionController:
         self._heartbeat_token = None
         self._leader_start = None
 
-        self._timers.cancel_heartbeat()
+        try:
+            self._timers.cancel_heartbeat()
+        finally:
+            if self._on_leadership_lost_locked is not None:
+                self._on_leadership_lost_locked()
 
     def _promote_to_leader_locked(
         self,
