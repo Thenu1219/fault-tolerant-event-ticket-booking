@@ -14,6 +14,7 @@ from src.common.schemas import (
     VoteResponse,
 )
 from src.config import NodeConfig
+from src.fault_tolerance.faults import FaultController, PeerFaultRejected
 
 
 class TransportError(Exception):
@@ -67,12 +68,15 @@ class PeerTransport:
         client: httpx.AsyncClient,
         stamp: Callable,
         observe: Callable,
+        *,
+        faults: FaultController | None = None,
     ) -> None:
         self._config = config
         self._client = client
         self._stamp = stamp
         self._observe = observe
         self._timeout = config.rpc_timeout_ms / 1000
+        self._faults = faults
 
     def _resolve_target(
         self,
@@ -134,21 +138,26 @@ class PeerTransport:
         ):
             raise ValueError("Invalid outbound RPC payload")
 
+        revision = self._faults.revision if self._faults is not None else None
         try:
             async with asyncio.timeout(self._timeout):
+                if self._faults is not None:
+                    await self._faults.before_request(peer_id, revision)
                 response = await self._client.post(
                     url,
                     json=outbound.model_dump(mode="json"),
                     timeout=self._timeout,
                     follow_redirects=False,
                 )
+                if self._faults is not None:
+                    await self._faults.before_response(peer_id, revision)
 
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise TransportTimeoutError(
                 f"RPC timeout while contacting {peer_id}"
             ) from exc
 
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, PeerFaultRejected) as exc:
             raise TransportConnectionError(
                 f"Communication with {peer_id} failed"
             ) from exc
