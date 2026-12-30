@@ -475,5 +475,90 @@ majority/minority and retry, then compares committed prefixes and state
 digests at matching application boundaries. Do not deploy the test harness.
 Run the existing three- and five-node production Docker smoke separately;
 it verifies startup, election, failover and persistent volumes, not public
-business endpoints (which do not exist yet). These are intermediate backend
+business endpoints (added in FTB-023 below). These are intermediate backend
 integration checks, not the final fault-injection/performance evaluation.
+
+
+## Public booking and committed read API (FTB-023)
+
+Run the existing three- or five-node deployment; use /cluster/status only
+to locate the currently observed leader. The public routes are available
+under /api/v1 and documented at /docs. A local leader hint is advisory;
+admission and majority commitment are decided by Raft, not by the HTTP
+adapter.
+
+| Request | Result |
+| --- | --- |
+| GET /api/v1/events | Immutable seed catalog (available runtime; no quorum assertion) |
+| POST /api/v1/bookings | 201 new confirmation, 200 confirmed replay, 409 conflict or ID reuse, 404 committed missing event/seat |
+| GET /api/v1/events/{event_id}/seats | 200 committed availability or 404 committed absent event |
+| GET /api/v1/requests/{request_id} | 200 existing stored outcome (including negative results), 404 absent at committed read index |
+
+Example (choose the observed leader port, not a fixed node):
+
+```powershell
+$leader = "http://127.0.0.1:8001" # replace with the observed leader
+$body = @{
+    request_id = "demo-request-1"
+    client_id = "demo-client"
+    event_id = "event-1"
+    seat_id = "A01"
+} | ConvertTo-Json
+Invoke-RestMethod "$leader/api/v1/events"
+Invoke-WebRequest -UseBasicParsing "$leader/api/v1/bookings" -Method Post -ContentType "application/json" -Body $body
+Invoke-WebRequest -UseBasicParsing "$leader/api/v1/bookings" -Method Post -ContentType "application/json" -Body $body
+Invoke-RestMethod "$leader/api/v1/events/event-1/seats"
+Invoke-RestMethod "$leader/api/v1/requests/demo-request-1"
+```
+
+Use a fresh deployment or unused request/seat for the first confirmation.
+BOOK accepts exactly the four nonblank UTF-8 string fields above. Preserve
+the exact request ID and payload across retries; changed payload with the
+same ID gives ID_REUSE and does not replace the original result. IDs are
+not trimmed or normalized; percent-encode IDs in URL paths. Invalid JSON,
+duplicate keys, invalid identifiers and extra fields return 422
+INVALID_REQUEST without admission. All intentional responses are JSON and
+Cache-Control: no-store.
+
+BOOK responses include the applied index of this attempt, original applied
+index and replayed flag. Both authoritative GETs append fresh READ commands
+with server-generated UUID invocation IDs. They return the captured
+state-machine result at that read's applied index; no local database read
+or cache fallback. A negative stored booking outcome is HTTP 200 on lookup.
+An absent lookup has original_applied_index=null and does not prove that a
+previous timed-out request will never commit.
+
+| Status/code | Meaning |
+| --- | --- |
+| 503 NOT_LEADER | Local admission rejected; configured leader_id or null, no redirect |
+| 503 QUEUE_FULL | Capacity rejection |
+| 503 NODE_UNAVAILABLE | Runtime unavailable |
+| 504 OUTCOME_UNKNOWN | Submission deadline or uncertain retirement; may have committed |
+| 500 INTERNAL_ERROR | Unexpected failure; mutable attempt may have committed |
+
+Retryable errors are not definitive booking failures. A timeout or lost
+connection is also uncertain. The adapter calls submit once with the
+existing 3-second deadline; no server retry, redirect or forward.
+The immutable catalog is not proof of a majority. New-client validation
+rejects all whitespace-only identifiers; historical valid whitespace BOOK
+entries remain interpretable for recovery and replication. Raw native
+Command, OrderingKey and LogEntry validation prevents unknown injected
+attributes being hidden by serialization before durable writes.
+Existing storage format and booking fingerprint are unchanged.
+
+Verification:
+
+```powershell
+python -m pytest tests/unit/test_validation_hardening.py tests/unit/test_public.py -v
+python -m pytest tests/integration/test_live_public.py -v -s
+python -m pytest -q
+python -m pip check
+```
+
+The new integration suite runs production HTTP endpoints on independent
+loopback processes and checks committed log entries and same-index durable
+state through concurrent requests, failover, restart and majority loss/heal.
+Run actual three- and five-node Docker business checks separately before and
+after merge; the previous control-plane smoke alone is not sufficient.
+Keep volumes, use distinct project names, and shut down via Compose down
+without -v. These are correctness checks, not the final workload evaluation.

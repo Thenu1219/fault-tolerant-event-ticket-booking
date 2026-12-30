@@ -73,7 +73,14 @@ def test_ln01_import_and_unstarted_app(config):
     for name in ("vote", "append"):
         assert client.post(f"/internal/v1/{name}", json={}).status_code == 503
     assert not config.db_path.exists()
-    assert not any(path.startswith(("/api/v1", "/admin/")) for path in app.openapi()["paths"])
+    paths = app.openapi()["paths"]
+    assert {path for path in paths if path.startswith("/api/v1")} == {
+        "/api/v1/events",
+        "/api/v1/events/{event_id}/seats",
+        "/api/v1/bookings",
+        "/api/v1/requests/{request_id}",
+    }
+    assert not any(path.startswith("/admin/") for path in paths)
 
 
 def test_ln02_fresh_assembly_and_arm_once(config, monkeypatch):

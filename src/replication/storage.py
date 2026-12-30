@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pydantic import ValidationError
 
 from src.common.schemas import Command, LogEntry
-from src.replication.commands import validate_command
+from src.replication.commands import require_raw_fields, validate_command
 
 
 class StorageError(RuntimeError):
@@ -423,6 +423,8 @@ class SQLiteStore:
                 raise ValueError("Invalid log entry")
 
             try:
+                require_raw_fields(entry, LogEntry)
+                validate_command(entry.command)
                 self._validate_log_integer(
                     entry.index, "Log entry index", minimum=1
                 )
@@ -434,9 +436,10 @@ class SQLiteStore:
                 validated = LogEntry.model_validate(
                     entry.model_dump(
                         mode="python",
-                        warnings=False,
+                        warnings="error",
                     ),
                     strict=True,
+                    extra="forbid",
                 )
 
                 validate_command(validated.command)
