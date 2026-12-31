@@ -1,5 +1,4 @@
 
-import json
 import os
 from pathlib import Path
 from typing import Annotated
@@ -8,15 +7,18 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    HttpUrl,
-    TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
 
 
+from src.common.wire_validation import (
+    NonObjectJSONError, WireValidationError, canonical_root_origin, strict_json_object,
+)
+
+
 PositiveMilliseconds = Annotated[int, Field(gt=0, strict=True)]
-URL_ADAPTER = TypeAdapter(HttpUrl)
 
 
 class NodeConfig(BaseModel):
@@ -52,6 +54,11 @@ class NodeConfig(BaseModel):
         if not value.strip():
             raise ValueError("Node ID must not be empty")
 
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Invalid node ID encoding") from None
+
         return value
 
     @field_validator("cluster_members")
@@ -70,12 +77,12 @@ class NodeConfig(BaseModel):
             if not node_id.strip():
                 raise ValueError("Member ID must not be empty")
 
-            url = URL_ADAPTER.validate_python(address)
+            try:
+                node_id.encode("utf-8")
+            except UnicodeError:
+                raise ValueError("Invalid member ID encoding") from None
 
-            if url.username or url.password or url.query or url.fragment:
-                raise ValueError("Invalid node base URL")
-
-            normalized = str(url).rstrip("/")
+            normalized = canonical_root_origin(address)
 
             if normalized in addresses:
                 raise ValueError("Duplicate node address")
@@ -143,9 +150,15 @@ def load_config() -> NodeConfig:
             )
 
     try:
-        members = json.loads(os.environ["CLUSTER_MEMBERS"])
-    except json.JSONDecodeError as exc:
-        raise ValueError("Invalid CLUSTER_MEMBERS JSON") from exc
+        members = strict_json_object(os.environ["CLUSTER_MEMBERS"])
+    except NonObjectJSONError:
+        # Preserve the existing field-level ValidationError for a valid
+        # JSON document of the wrong top-level type, without logging it.
+        raise ValidationError.from_exception_data("NodeConfig", [{
+            "type": "dict_type", "loc": ("cluster_members",), "input": "<non-object JSON>",
+        }]) from None
+    except WireValidationError:
+        raise ValueError("Invalid CLUSTER_MEMBERS JSON") from None
 
     settings = {
         "node_id": os.environ["NODE_ID"],
