@@ -472,7 +472,11 @@ class BookingClient:
                     next_node = next(ids[(position + offset) % len(ids)]
                                      for offset in range(1, len(ids) + 1)
                                      if ids[(position + offset) % len(ids)] not in tried)
-                await asyncio.sleep(min(delay, max(0.0, deadline - loop.time())))
+                # Event-loop timers may wake early. Honor the monotonic backoff
+                # target (including a final wait clipped to the operation deadline).
+                wake_at = min(deadline, loop.time() + delay)
+                while (wait := wake_at - loop.time()) > 0:
+                    await asyncio.sleep(wait)
                 delay = min(0.5, delay * 2)
                 node = next_node
             last_error = last_error or "DEADLINE"
