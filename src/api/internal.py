@@ -3,6 +3,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ValidationError
 
+from src.common.wire_validation import WireValidationError, strict_json_object
 from src.common.schemas import (
     AppendEntries, AppendResponse, NodeStatus, RequestVote, RpcEnvelope, VoteResponse,
 )
@@ -27,10 +28,11 @@ def _runtime(request: Request) -> NodeRuntime:
 async def _parse(request: Request, envelope_type):
     body = await request.body()
     try:
+        strict_json_object(body)
         # JSON-aware strict validation preserves the correct enum wire format
         # and forbids nested extras before any durable clock observation.
         return envelope_type.model_validate_json(body, strict=True, extra="forbid")
-    except ValidationError as exc:
+    except (WireValidationError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail="Invalid RPC envelope") from exc
 
 

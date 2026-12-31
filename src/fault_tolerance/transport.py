@@ -6,6 +6,7 @@ from collections.abc import Callable
 import httpx
 from pydantic import ValidationError
 
+from src.common.wire_validation import WireValidationError, strict_json_object
 from src.common.schemas import (
     AppendEntries,
     AppendResponse,
@@ -168,13 +169,14 @@ class PeerTransport:
             )
 
         try:
+            strict_json_object(response.content)
             envelope = RpcEnvelope[response_type].model_validate_json(
                 response.content,
                 strict=True,
                 extra="forbid",
             )
 
-        except ValidationError as exc:
+        except (WireValidationError, ValidationError) as exc:
             raise InvalidResponseError(
                 "Invalid RPC response envelope"
             ) from exc

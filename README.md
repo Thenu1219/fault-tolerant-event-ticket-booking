@@ -1095,3 +1095,46 @@ instants; small-sample p95 is exploratory. Compare control and crash separately
 for each topology; a successful run is not proof of general linearizability or
 an SLA. The final Docker pass marker appears only after all selected scenarios
 and their scoped cleanup complete.
+
+### FTB-029 — strict cluster configuration and peer RPC integrity
+
+Every configured member must be a root HTTP(S) origin: for example
+`http://node1:8000`, `http://localhost:8001/` or
+`https://[2001:db8::1]:8443`. Paths other than a single optional trailing
+slash, query/fragment markers (even empty), credentials, encoded or malformed
+hosts, whitespace/control characters, invalid ports and ambiguous IPv4
+spellings are rejected. Valid original addresses and member identifiers are
+preserved. Distinct members cannot share the same canonical origin (scheme,
+case-insensitive DNS/IDNA, optional terminal DNS dot, standard IP spelling,
+default port and trailing slash). This is syntactic uniqueness, not DNS
+resolution or proof of distinct physical machines.
+
+`CLUSTER_MEMBERS` must be a UTF-8 JSON object without duplicate keys, including
+escaped equivalents. Failed configuration validation occurs before runtime
+assembly or database creation. Cluster sizes, quorum, timing defaults and
+defensive membership copies remain unchanged.
+
+Internal vote/append requests and successful peer HTTP responses are checked
+as original UTF-8 JSON for duplicate keys at any depth, malformed or trailing
+JSON, non-object roots and non-finite numbers. The existing strict typed
+JSON-mode validation still operates on the original bytes. An invalid inbound
+envelope returns HTTP 422 before protocol observation; a malformed successful
+response raises `InvalidResponseError` without accepting its Lamport stamp.
+The outbound request itself may already have been stamped once. Availability,
+fault gates, non-2xx errors, identity/correlation, typed protocol semantics
+and existing deadlines retain their original ordering. The additional parse
+has CPU/memory cost; this change does not establish a hard parse-time bound
+or introduce a new body-size limit.
+
+Focused verification (including raw wire input, genuine ASGI routes, HTTPX
+transport, durable snapshots and unchanged peer behavior):
+
+```powershell
+python -m pytest tests/unit/test_wire_validation.py tests/unit/test_server_config_integrity.py tests/unit/test_peer_wire_integrity.py -q
+```
+
+For the final candidate, run the full suite and
+`python -u -m scripts.verify_live_faults --mode both` once; record their actual
+results against the candidate tree. Keep FTB-027 and FTB-028 runtime checks
+in the integrated release gate. Do not infer successful live-network
+verification merely from passing focused tests.
