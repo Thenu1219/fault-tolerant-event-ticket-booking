@@ -24,6 +24,7 @@ from src.fault_tolerance.transport import PeerTransport
 from src.ordering.hooks import InvalidIncomingRpcError, RpcOrderingHooks, RpcPayload
 from src.ordering.persistent_clock import PersistentLamportClock
 from src.ordering.queue import PendingQueue
+from src.ordering.skew_control import ClockControl
 from src.replication.recovery import restore_and_replay, validate_recovery_state
 from src.replication.schema import DatabaseIdentity, initialize
 from src.replication.state_machine import AppliedResult, BookingStateMachine
@@ -57,6 +58,7 @@ class NodeRuntime:
         self.config = config
         self._enable_faults = enable_faults
         self.faults: FaultController | None = None
+        self.clock_control: ClockControl | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._phase = "new"
         self.failure: Exception | None = None
@@ -106,6 +108,7 @@ class NodeRuntime:
             )
             if self._enable_faults:
                 self.faults = FaultController(self.config)
+                self.clock_control = ClockControl(self.config)
             path = self.config.db_path
             if str(path) == ":memory:":
                 raise ValueError("A durable database file is required")
@@ -295,18 +298,44 @@ class NodeRuntime:
         except Exception as exc:
             await self._fail_closed(exc)
 
+    def _trace_before(self) -> int | None:
+        control = self.clock_control
+        if control is None or not control.capture_enabled:
+            return None
+        try:
+            assert self.clock is not None
+            return self.clock.value
+        except Exception:
+            control.diagnostic_failure()
+            return None
+
+    def _trace_after(self, envelope: RpcEnvelope, before: int | None, *, receive: bool) -> None:
+        control = self.clock_control
+        if before is None or control is None:
+            return
+        try:
+            assert self.clock is not None
+            record = control.record_receive if receive else control.record_send
+            record(envelope, local_before=before, local_after=self.clock.value)
+        except Exception:
+            control.diagnostic_failure()
+
     def _stamp(self, payload: RpcPayload, *, correlation_id: str | None = None):
         self.check_available()
         assert self.hooks is not None
+        before = self._trace_before()
         try:
-            return self.hooks.stamp(payload, correlation_id=correlation_id)
+            envelope = self.hooks.stamp(payload, correlation_id=correlation_id)
         except Exception as exc:
             self._record_failure(exc)
             raise
+        self._trace_after(envelope, before, receive=False)
+        return envelope
 
     def _observe(self, envelope: RpcEnvelope) -> None:
         self.check_available()
         assert self.hooks is not None
+        before = self._trace_before()
         try:
             self.hooks.observe(envelope)
             self.check_available()
@@ -316,6 +345,7 @@ class NodeRuntime:
         except Exception as exc:
             self._record_failure(exc)
             raise
+        self._trace_after(envelope, before, receive=True)
 
     async def _callback(self, callback: Callable[[int], Awaitable[None]], token: int) -> None:
         task = asyncio.current_task()

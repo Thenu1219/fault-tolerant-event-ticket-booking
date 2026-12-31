@@ -14,6 +14,12 @@ class WallClock:
             time.time if time_source is None else time_source
         )
         self._offset_seconds = 0.0
+        self._offset_ms = 0
+
+    @property
+    def offset_ms(self) -> int:
+        """Return the exact last configured offset in milliseconds."""
+        return self._offset_ms
 
     def now(self) -> float:
         """Return Unix wall-clock time with the configured offset."""
@@ -26,3 +32,4 @@ class WallClock:
 
         offset_seconds = ms / 1000
         self._offset_seconds = offset_seconds
+        self._offset_ms = ms
