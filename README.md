@@ -1138,3 +1138,58 @@ For the final candidate, run the full suite and
 results against the candidate tree. Keep FTB-027 and FTB-028 runtime checks
 in the integrated release gate. Do not infer successful live-network
 verification merely from passing focused tests.
+
+## FTB-030: Measured follower backlog and recovery
+
+The measurement tool stops one **follower**, not the leader, in a fresh scoped
+three- or five-node Compose project. Fault controls are disabled. It uses
+ordinary public APIs to confirm a unique booking for A01, then generates
+exactly 10, 50 or 100 sequential Raft-ordered seat reads through the majority
+leader while the follower is stopped. The committed read commands grow the
+log without creating more bookings. Actual lag is W1 - W0, where W0 is the
+verified pre-stop durable watermark and W1 is the majority watermark before
+restart. The script checks invocation IDs, read outcomes, prior committed
+prefix, same-index replica snapshots, marker booking and request result.
+
+```powershell
+python -m pytest tests/unit/test_cluster_recovery_measurement.py -q
+python -u -m scripts.measure_cluster_recovery --mode three --gap 10
+python -u -m scripts.measure_cluster_recovery --mode three --gap 50
+python -u -m scripts.measure_cluster_recovery --mode three --gap 100
+python -u -m scripts.measure_cluster_recovery --mode five --gap all
+```
+
+Stage the reviewed candidate first; retain the raw output, exact tree and
+environment metadata. Reuse the three/10 smoke in the six-case matrix only
+if the tree and settings are identical. Each case uses its own owned project,
+verified abrupt follower stop, original container and named volume restart.
+Only its containers/network are removed; named volumes and logs are retained.
+A failed or incomparable required case exits nonzero; it is not silently
+retried. No ordered reads/writes run during restart observation. Additional
+NOOPs or observed leadership/term changes invalidate the strict comparison
+even if safety evidence passes.
+
+Restart durations are monotonic host observations, including Docker helper
+start/identity checks and polling overhead, not internal SQLite replay time
+or a guaranteed recovery SLA. First reachable and first caught-up are
+observed after the restart call returns; if already caught up, report the
+observed upper bound. Record status counts, polling interval and final
+stable convergence separately. Per-read latency is end-to-end; p95 at fewer
+than 100 observations is exploratory.
+
+The script estimates JSON **body bytes**, not actual network traffic, using
+the existing typed AppendEntries envelope and HTTPX serializer over the
+actual committed suffix. The synthetic empty heartbeat uses the same
+boundary and envelope metadata; bytes exclude headers, framing and retries.
+No protocol or transport changes are made. For healthy booking comparisons,
+retain the original FTB-028 control provenance or run its existing controls
+once on the comparable environment:
+```powershell
+python -u -m scripts.verify_live_workload --mode both --condition control --repeat 1
+```
+Compare 3/5 nodes using the same 40-primary-write workload and denominators,
+not read latency versus booking throughput. Neither isolated samples nor
+client round trips establish a peer RPC timing margin, scalability limit,
+or universal absence of failures. Run one full regression on the final
+candidate, retain all failures, and independently reproduce the focused
+checks plus one representative recovery case before merge.
