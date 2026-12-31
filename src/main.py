@@ -42,7 +42,9 @@ def create_app(config: NodeConfig | None = None, *, enable_faults: bool | None =
     application.include_router(public_router)
     if enable_faults:
         from src.api.faults import router as fault_router
+        from src.api.clock import router as clock_router
         application.include_router(fault_router)
+        application.include_router(clock_router)
 
     @application.get("/health")
     def health_check():

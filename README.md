@@ -959,3 +959,93 @@ do not infer completion from a partial log. Timings are observation
 intervals including HTTP/polling/CLI scheduling, not pure detection times
 or an SLA. The real TCP tests and Docker verifier require actual
 available local ports, and Docker tests require a running Linux engine.
+
+## FTB-027: live application wall-clock skew and causal ordering
+
+The clock lab is disabled by default. With the existing trusted local
+`FTB_ENABLE_FAULTS=1` option, each running node owns a **volatile** application
+wall clock and bounded observation buffer. This does not adjust the host or
+container clock, change Raft/transport/client timers, change a database
+schema, alter the peer fault policy, or insert any new logical ticks.
+Restarting the same node resets the lab controls, while the real persistent
+Lamport counter and committed state recover normally.
+
+The local endpoints are `GET/PUT/DELETE /admin/v1/clock` and
+`GET /admin/v1/clock/trace`. PUT takes exactly
+`{"offset_ms":10000,"capture_enabled":true}`, replacing the offset (strict
+integer −60000 through 60000) and capture flag. All replies are no-store.
+A new off→on capture increments the generation and clears previous records;
+turning capture off freezes them, and DELETE restores zero offset and
+disables capture without erasing the last window. Trace storage retains up
+to 1,024 observations per node; eviction and diagnostic error counters are
+reported explicitly. Never interpret incomplete or evicted observations as
+proof of causal correctness.
+
+For an example three-node trusted local lab with a complete endpoint map:
+
+```powershell
+$env:FTB_ENABLE_FAULTS = "1"
+$env:FTB_CLIENT_NODES = '{"node1":"http://127.0.0.1:8001","node2":"http://127.0.0.1:8002","node3":"http://127.0.0.1:8003"}'
+docker compose -p ftb027-demo -f docker-compose.yml up -d --build
+python -m scripts.clock_skew status --node node2
+python -m scripts.clock_skew set --node node2 --offset-ms 10000 --capture
+python -m scripts.clock_skew set --node node2 --offset-ms 10000
+python -m scripts.clock_skew trace --node node2
+python -m scripts.clock_skew set --node node2 --offset-ms -10000 --capture
+python -m scripts.clock_skew clear --node node2
+docker compose -p ftb027-demo -f docker-compose.yml down
+Remove-Item Env:FTB_ENABLE_FAULTS
+Remove-Item Env:FTB_CLIENT_NODES
+```
+
+Use the existing five-node Compose file and full node1–5 map for a five-node
+lab. Clear every experimentally modified node, confirm zero offset/capture
+off, and report any unreachable or unclear readback before interpreting
+results. These are unauthenticated lab-only routes, not production admin
+endpoints. Do not expose them beyond a trusted local environment.
+
+The example is a control usage demonstration, **not** full causal evidence.
+The verifier below opens short matched windows across all nodes, freezes
+them, validates actual identities/generations, local recurrence and matched
+send/receive edges plus correlated request/reply chains. A successful stamp
+is a **send attempt**, not a delivery guarantee. A physical inversion means
+the sender's sampled wall time exceeds the receiver's sampled wall time;
+the matched Lamport causal edge must still increase. Unmatched attempts and
+transition edges are reported separately. Business operations continue under
+the same offsets after short trace capture, avoiding buffer overflow from
+slow operations. The verifier checks actual committed indexes, command
+ordering keys, concurrent conflicting bookings, same-ID replay, and equal
+common-index durable state after reset and restart. Committed log index—not
+wall time or global Lamport sorting—is the authoritative replicated order.
+No wall-clock subtraction is used as network latency.
+
+Run the authoritative verifiers from the repository root using the pinned
+environment and isolated local clusters, with no port collisions:
+
+```powershell
+python -m pytest -q tests/unit/test_clock_controls.py tests/unit/test_clock_api.py tests/unit/test_ordering_trace.py tests/unit/test_clock_operator.py tests/unit/test_ordering_experiment.py
+python -m pytest -q -s tests/integration/test_live_skew.py
+python -u -m scripts.measure_ordering
+python -u -m scripts.verify_live_skew --mode both
+python -u -m scripts.verify_live_faults --mode both
+python -m pytest -q
+```
+
+The skew Docker verifier uses unique owned projects, sequential 3/5-node
+runs and checks default-off routes separately. Named volumes are retained
+for evidence; do not delete volumes during verification. Save raw logs and
+actual exit codes outside Git. No run is declared successful until its final
+marker and exit code are available.
+
+The isolated benchmark records real per-operation nanoseconds plus
+microsecond summary (median, nearest-rank p95, min/max and count).
+It uses disposable initialized SQLite databases, real persisted counters and
+reopen checks; no production database or configuration is changed. Warm-up
+is excluded. Wall sampling is only a comparison baseline, not an equivalent
+ordering mechanism. Durable operation times include validation and SQLite
+transaction costs. Queue cohorts compare real 0 ms and 5 ms windows with the
+same admissions; all proposals are drained and futures disposed, and actual
+drain-group sizes are recorded. Cohort collection includes scheduling and
+is not end-to-end commit latency or a throughput guarantee. P95 for fewer
+than 100 samples is explicitly exploratory. Repeat representative workloads
+before drawing performance conclusions.
