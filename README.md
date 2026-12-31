@@ -1049,3 +1049,49 @@ drain-group sizes are recorded. Cohort collection includes scheduling and
 is not end-to-end commit latency or a throughput guarantee. P95 for fewer
 than 100 samples is explicitly exploratory. Repeat representative workloads
 before drawing performance conclusions.
+
+### FTB-028: Active-write leader crash and consistency verification
+
+Run the independent history verifier and live TCP tests from the repository root:
+
+```powershell
+python -m pytest tests/unit/test_workload_verification.py -q
+python -m pytest tests/integration/test_live_workload.py -v -s
+```
+
+For the isolated Docker experiment, start Docker and ensure the selected
+localhost ports (8001–8003 or 8001–8005) are unused. Stage reviewed source first.
+Run the following command with the same Python environment as the tests:
+
+```powershell
+python -u -m scripts.verify_live_workload --mode both --condition both --repeat 1
+```
+
+The default runs four independent scenarios: 3-node control, 3-node crash,
+5-node control and 5-node crash. Select `--mode three|five|both`,
+`--condition control|crash|both` and `--repeat 1..10` to vary the bounded
+experiment. Preserve complete stdout/stderr including failed trial records.
+Each sample uses a fresh unique Compose project, with fault controls disabled;
+only the owned project is stopped and its named volumes are retained.
+
+Ten independent real HTTP clients submit four primary bookings each, with a
+pre-workload marker, a fresh probe, a contested seat, and same-ID replays.
+The crash run verifies the observed current leader, actual body-send overlap,
+a Compose SIGKILL (exit 137, not OOM), and a closed target port. It requires
+fresh confirmation while that leader is down, then restarts the exact
+container and volume and verifies a common durable watermark. The control
+uses the same plan without a kill. Read-only SQLite snapshots and actual
+client responses are checked against an independent replay of the committed
+history, including exact request results, ownership, and authoritative reads.
+Only an overlap miss can trigger a fresh trial (maximum three per sample);
+safety failures abort. Never use graceful stop as crash evidence.
+
+JSON logs contain candidate Git tree, environment, run IDs, observer monotonic
+timestamps, actual outcomes, durable prefixes, and trial summaries. Throughput
+counts distinct new primary confirmations over the primary workload window;
+replays are not new bookings. Latencies use observed operation intervals.
+Failover and availability measurements are observer bounds, not exact crash
+instants; small-sample p95 is exploratory. Compare control and crash separately
+for each topology; a successful run is not proof of general linearizability or
+an SLA. The final Docker pass marker appears only after all selected scenarios
+and their scoped cleanup complete.
