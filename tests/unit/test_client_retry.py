@@ -363,6 +363,67 @@ def test_cl18_exhaustion(op, category):
     assert result.payload == BOOK if op == "book" else result.payload is None
 
 
+@pytest.mark.parametrize("op,category", [
+    ("book", "OUTCOME_UNKNOWN"), ("seats", "UNAVAILABLE"),
+    ("lookup", "UNAVAILABLE"), ("events", "UNAVAILABLE"),
+])
+@pytest.mark.parametrize("budget,expected_times", [
+    (.36, [0, .1, .3]),
+    (1.8, [0, .1, .3, .7, 1.2, 1.7]),
+])
+@pytest.mark.parametrize("early_wake", [False, True])
+def test_cl18_monotonic_backoff_with_early_timer_wake(
+    monkeypatch, op, category, budget, expected_times, early_wake
+):
+    """An early event-loop wake cannot shorten backoff or enable a fourth short-budget attempt."""
+    async def task():
+        loop = asyncio.get_running_loop()
+        now = 0.0
+        calls, times, records = [], [], []
+
+        async def sleep(seconds):
+            nonlocal now
+            assert seconds > 0
+            # Model timer granularity: a scheduled delay may complete early.
+            # Short residual waits advance to their target to ensure progress.
+            now += seconds - .01 if early_wake and seconds > .02 else seconds
+
+        async def handler(request):
+            calls.append(request)
+            times.append(now)
+            raise httpx.ConnectError("unavailable", request=request)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "time", lambda: now)
+            patch.setattr(asyncio, "sleep", sleep)
+            async with BookingClient(
+                NODES, transport=httpx.MockTransport(handler), observer=records.append
+            ) as client:
+                if op == "book":
+                    result = await client.book(BOOK, budget=budget)
+                elif op == "events":
+                    result = await client.events(budget=budget)
+                else:
+                    result = await getattr(client, op)(RID, budget=budget)
+        assert result.category == category
+        assert result.response is None and result.outcome is None
+        assert result.last_error == "ConnectError"
+        assert times == pytest.approx(expected_times)
+        assert all(t < budget for t in times)
+        assert result.elapsed_ms == pytest.approx(budget * 1000)
+        assert result.attempt_count == len(expected_times) == len(calls)
+        assert [r.url.host for r in calls] == [
+            f"{'abc'[i % 3]}.example" for i in range(len(expected_times))
+        ]
+        attempts = [r for r in records if r["record_type"] == "attempt"]
+        assert [r["attempt_number"] for r in attempts] == list(range(1, len(calls) + 1))
+        assert len([r for r in records if r["record_type"] == "operation_result"]) == 1
+        if op == "book":
+            assert all(json.loads(r.content) == BOOK for r in calls)
+
+    run(task())
+
+
 @pytest.mark.parametrize("during", ["request","backoff"])
 def test_cl19_cancel(during):
     async def task():
