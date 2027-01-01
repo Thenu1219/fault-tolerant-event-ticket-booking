@@ -16,8 +16,9 @@ SCS2314 Middleware Architecture group assignment.
 
 ### Prerequisites
 
-- Python 3.12
-- Git
+- Python 3.12 on Windows x86-64 (C0 inventory: 3.12.3).
+- Git and PowerShell.
+- For the Docker deployment: Docker Desktop with Linux/amd64 containers and Compose.
 
 ### 1. Clone the repository
 
@@ -28,6 +29,9 @@ cd fault-tolerant-event-ticket-booking
 
 ### 2. Create and activate a virtual environment
 
+Use a fresh Git clone for release verification. Do not overwrite an existing
+virtual environment or reuse a database from another cluster.
+
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -36,10 +40,26 @@ py -3.12 -m venv .venv
 ### 3. Install dependencies
 
 ```powershell
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python --version
+python -m pip --version
+python -m pip install -r requirements.txt -c constraints-windows.txt
 python -m pip check
+python -m pip list --format=json
+python -m client --help
 ```
+
+The four direct pins remain in `requirements.txt`. The two constraints files
+contain the exact application/test dependency closure for the inventoried
+Windows Python 3.12 host and Linux/amd64 image, respectively. The Windows
+closure includes colorama; the Linux closure does not. Existing platform
+version differences are preserved rather than upgraded. Bootstrap pip (and
+setuptools/wheel if present) is recorded separately, not constrained as an
+application dependency. Check the installed graph against the corresponding
+constraints file as well as running pip check: pip check alone does not
+prove exact versions or absence of unrelated installed packages. Do not use
+the Windows constraints for the image or silently fall back to unconstrained
+installation. A different interpreter patch or platform requires fresh
+verification and recorded provenance.
 
 ### 4. Run the application
 
@@ -112,9 +132,33 @@ docker info
 ```
 
 Check that the Docker server is reachable and reports Linux containers.
-The image installs the existing `requirements.txt` pins without changes.
-Builds require access to the base-image registry and configured Python package
-index. Resolve installation or daemon errors before continuing.
+The image installs the existing direct pins using `constraints-linux.txt`.
+The Dockerfile pins the Linux/amd64 manifest of the Python 3.12 slim image:
+`sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd`.
+FTB-031 C0 registry inspection associated that descriptor with index
+`sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`
+and Python 3.12.16 slim-trixie. The historical FTB-030 base digest was not
+available; this is a fresh pinned release candidate, not a claim that the
+historical images used this digest. Existing app image IDs are not base
+registry digests. Builds require registry/index access; do not bypass TLS,
+authentication, or dependency checks. Exact version and digest selection
+does not imply byte-identical builds or a supply-chain security audit.
+Record actual architecture, Python, pip, SQLite, image ID and packages.
+
+### Clean demonstration quickstart
+
+1. Complete the Windows host setup above and build/inspect the pinned Linux image.
+2. Start only the three-node cluster below with fault controls disabled; use
+   the bounded health and configuration checks. Health is liveness, not
+   readiness. Check /cluster/status and wait for an agreed leader before
+   booking. The existing healthy workload verifier performs stronger
+   election, commit and durable-state verification.
+3. From the host venv use the CLI examples in FTB-025 below. Use a fresh
+   demo project or unused request IDs and seats. Stop the three-node project
+   with its own compose flags before optionally starting five nodes.
+4. For reproducible measured gates, stop demo projects and run the existing
+   healthy workload controls and release checklist below from a clean,
+   reviewed Git checkout.
 
 ### Cluster layouts
 
@@ -145,23 +189,31 @@ Do not change membership when stopping one node.
 ### 1. Build and inspect the image
 
 ```powershell
-docker build -t ftb-node:local .
+docker build --pull -t ftb-node:local .
 docker run --rm --entrypoint python ftb-node:local --version
+docker run --rm --entrypoint python ftb-node:local -m pip --version
 docker run --rm --entrypoint python ftb-node:local -m pip check
-docker image inspect ftb-node:local --format '{{json .Config.Cmd}} {{.Config.User}}'
-docker run --rm --entrypoint python ftb-node:local -c "from pathlib import Path; import os; assert os.geteuid() == 10001; root=Path('/app'); assert {p.name for p in root.iterdir()}=={'requirements.txt','src'}; assert all(p.suffix=='.py' for p in (root/'src').rglob('*') if p.is_file()); print('Only required runtime files found')"
+docker run --rm --entrypoint python ftb-node:local -m pip list --format=json
+docker image inspect ftb-node:local --format '{{.Id}} {{.Os}} {{.Architecture}} {{json .Config.Cmd}} {{.Config.User}}'
+docker run --rm --entrypoint python ftb-node:local -c "from pathlib import Path; import os,tempfile,sqlite3; assert (os.geteuid(),os.getegid()) == (10001,10001); root=Path('/app'); assert {p.name for p in root.iterdir()}=={'requirements.txt','constraints-linux.txt','src'}; assert all(p.suffix=='.py' for p in (root/'src').rglob('*') if p.is_file()); f=tempfile.TemporaryFile(dir='/data'); f.write(b'ok'); f.close(); print('Only required runtime files found; writable data directory; SQLite',sqlite3.sqlite_version)"
 ```
 
-Expect Python 3.12, no broken requirements, the single-worker command without
-reload, and user 10001:10001. The final command inspects application image
-contents; the Dockerfile copies only requirements and source, and
+Expect Python 3.12, Linux/amd64, no broken requirements, the single-worker
+command without reload, and user 10001:10001. Compare the installed package
+list against Linux constraints, ignoring only recorded bootstrap packages.
+The final command runs in a disposable container without mounting an
+existing volume; it verifies application contents and /data writability.
+The Dockerfile copies only requirements, Linux constraints and source;
 `.dockerignore` excludes local/sensitive artifacts from the build context.
+For release verification, use one fresh `docker build --pull --no-cache
+-t ftb-node:local .` while all experiment projects are stopped.
 
 ### 2. Start one cluster
 
-Three-node development deployment:
+Three-node development deployment (normal operation; fault controls off):
 
 ```powershell
+Remove-Item Env:FTB_ENABLE_FAULTS -ErrorAction SilentlyContinue
 docker compose -p ftb-dev -f docker-compose.yml config
 docker compose -p ftb-dev -f docker-compose.yml up --build -d
 docker compose -p ftb-dev -f docker-compose.yml ps
@@ -1193,3 +1245,52 @@ client round trips establish a peer RPC timing margin, scalability limit,
 or universal absence of failures. Run one full regression on the final
 candidate, retain all failures, and independently reproduce the focused
 checks plus one representative recovery case before merge.
+
+
+## FTB-031 release readiness checklist
+
+- Verify Git tree, constraints files and clean checkout, and keep dependency,
+  package, image, runtime and test evidence outside the repository. Record
+  the installed host and container graph, Python/pip/SQLite versions, Docker
+  Engine and Compose versions, base registry descriptor and actual image IDs.
+  Keep generated virtual environments, databases, SQLite WAL/SHM/journals,
+  evidence, credentials and backup archives out of commits. Ignore rules
+  do not remove files already tracked by Git.
+- In the clean Windows venv run the focused release hygiene tests, CLI help,
+  dependency checks and one full candidate regression. After image inspection,
+  render both Compose configurations with fault controls disabled, checking
+  fixed membership, loopback ports and isolated named volumes. For actual
+  healthy three-/five-node operation run the existing control verifier once:
+
+  ```powershell
+  python -m pytest tests/unit/test_release_hygiene.py -q
+  python -m client --help
+  python -m pip check
+  python -u -m scripts.verify_live_workload --mode both --condition control --repeat 1
+  python -m pytest -q
+  ```
+
+- On a fresh candidate, preserve the actual results (including warnings);
+  record the existing Starlette TestClient/httpx deprecation warning if
+  observed. Do not upgrade or suppress it simply to remove the warning.
+  Reuse gates after merge only with the exact tested tree and applicable
+  environment identity. Existing fault verifiers (FTB-026/027/028) still
+  provide the crash, partition, skew and active-write scenarios for the final
+  integrated evaluation; follow their earlier enablement/cleanup instructions.
+  Retain FTB-030 evidence with its original environment and limitations.
+- If setup fails, check the Linux engine, registry/index access, architecture,
+  exact constraints and pip check before investigating the app. Verify ports
+  8001–8005 are unused by unrelated processes. If no stable leader emerges,
+  inspect each node's /cluster/status and logs; do not treat health as quorum.
+  Missing or invalid DB binding must be corrected or migrated offline using
+  the existing FTB-024 procedure. Never delete a named volume, prune the
+  system, reset data or weaken checks to make a demo pass. Tear down only
+  the owned Compose project with its own flags, without -v.
+- Final assignment readiness (FTB-032): retain actual results for all five
+  required fault scenarios, design and trade-off explanations for each
+  member, and genuine independent reviews. Prepare the report PDF, YouTube
+  demo (maximum 15 minutes), and live demo/viva. The official submission ZIP
+  contains only the submission README (names, index numbers, emails, roles,
+  GitHub and video links) and report PDF. This repository README is the
+  setup guide, not the submission README. Deployment readiness alone is
+  not completion of the final assessment.

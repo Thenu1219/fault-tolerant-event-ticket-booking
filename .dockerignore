@@ -3,6 +3,7 @@
 # caches, database files, local data, backup archives and patch artifacts.
 **
 !requirements.txt
+!constraints-linux.txt
 !src
 !src/**
 
