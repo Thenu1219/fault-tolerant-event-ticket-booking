@@ -14,6 +14,8 @@ SCS2314 Middleware Architecture group assignment.
 
 ## How to run
 
+For the Eventra customer portal, dashboard and isolated demonstrations, see the [Eventra startup and examiner guide](ui/README.md).
+
 ### Prerequisites
 
 - Python 3.12 on Windows x86-64 (C0 inventory: 3.12.3).

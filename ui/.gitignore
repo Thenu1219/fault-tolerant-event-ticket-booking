@@ -1,0 +1,6 @@
+/runs/
+/evidence/
+/profile-*/
+*.log
+*.zip
+*.png
