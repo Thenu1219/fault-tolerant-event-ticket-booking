@@ -1,0 +1,16 @@
+services:
+  node1:
+    image: eventra05-normal5:baseline
+    ports: !override ["127.0.0.1:28001:8000"]
+  node2:
+    image: eventra05-normal5:baseline
+    ports: !override ["127.0.0.1:28002:8000"]
+  node3:
+    image: eventra05-normal5:baseline
+    ports: !override ["127.0.0.1:28003:8000"]
+  node4:
+    image: eventra05-normal5:baseline
+    ports: !override ["127.0.0.1:28004:8000"]
+  node5:
+    image: eventra05-normal5:baseline
+    ports: !override ["127.0.0.1:28005:8000"]
